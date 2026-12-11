@@ -229,6 +229,176 @@ class Hodoscope:
         else:
             return np.ones(len(energies))
     
+    def bin_to_channels(
+        self,
+        output_beam: np.ndarray,
+        reference_energy: float,
+        particle: Literal['proton', 'deuteron', 'neutron', 'gamma'],
+        recoil_particle_yield: float,
+        time_gate_percentiles: Tuple[float, float] = (0, 100),
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Bin the output beam into hodoscope channels.  This does not include background.
+        
+        Parameters:
+            output_beam: an nx7 array with columns for
+                         - x-position relative to the central ray in meters
+                         - x-momentum as a fraction of the central ray momentum
+                         - y-position relative to the central ray in meters
+                         - y-momentum as a fraction of the central ray momentum
+                         - some deranged negative time-of-flight metric in meters
+                         - energy difference from the central ray as a fraction of the central ray energy
+                         - particle weight in any units
+            reference_energy: the energy of the central ray in MeV (needed for interpreting output_beam)
+            particle: the name of the type of recoil particle
+            recoil_particle_yield: the actual number of recoil particles represented by output_beam (any units)
+            time_gate_percentiles: breakpoints, expressed as percentiles of the actual recoil particles
+        Returns (signal, unclipped_signal, channel_time_windows) per channel
+        signal: weighted by detector_sensitivity.
+                Units: MeV deposited (detector_used=True) or counts (detector_used=False).
+        signal_std: Units: MeV deposited (detector_used=True) or counts (detector_used=False).
+        total:  signal summed over all x-accepted particles (denominator for coverage).
+        channel_time_windows: shape (n_bins, 2) arrival-time percentile bounds [s]; NaN when use_time_gating is False.
+        """
+        x_positions = output_beam[:, 0] * 100  # m → cm
+        y_positions = output_beam[:, 2] * 100  # m → cm
+        output_energies_MeV = reference_energy * (1 + output_beam[:, 5])
+        
+        sensitivities = self.get_detector_response(
+            energies=output_energies_MeV,
+            particle=particle,
+        )
+        particle_weights = output_beam[:, 6] * recoil_particle_yield / np.sum(output_beam[:, 6])  # in units of particle
+        signal_weights = particle_weights * sensitivities
+        
+        bin_edges_cm = self.channel_edges * 100
+        bin_heights_cm = self.channel_heights * 100
+        channel_y_centers_cm = self.channel_y_centers * 100
+        n_bins = len(bin_edges_cm) - 1
+        bin_indices = np.digitize(x_positions, bin_edges_cm) - 1
+        
+        arrival_times = output_beam[:, 4]  # TODO: no, this is not in seconds
+        signal_per_bin = np.zeros(n_bins)
+        count_per_bin = np.zeros(n_bins)
+        total_per_bin = np.zeros(n_bins)
+        channel_time_windows = np.full((n_bins, 2), np.nan)
+        for b in range(n_bins):
+            in_bin = bin_indices == b
+            accepted = in_bin & (
+                np.abs(y_positions - channel_y_centers_cm[b]) <= bin_heights_cm[b] / 2
+            )
+            total_per_bin[b] = np.sum(signal_weights[in_bin])
+            signal_per_bin[b] = np.sum(signal_weights[accepted])
+            count_per_bin[b] = np.sum(particle_weights[accepted])
+            if self.use_time_gating:
+                times_in_channel = arrival_times[accepted]
+                if len(times_in_channel) > 0:
+                    channel_time_windows[b, 0] = np.percentile(times_in_channel, time_gate_percentiles[0])
+                    channel_time_windows[b, 1] = np.percentile(times_in_channel, time_gate_percentiles[1])
+        
+        signal_std_per_bin = np.where(
+            count_per_bin > 0,
+            signal_per_bin / np.sqrt(count_per_bin) if self.detector_used else np.sqrt(count_per_bin),
+            np.nan,
+        )
+        
+        return signal_per_bin, signal_std_per_bin, total_per_bin, channel_time_windows
+        
+        
+    def compute_density_map(
+        self,
+        output_beam: np.ndarray,
+        reference_energy: float,
+        particle: Literal['proton', 'deuteron', 'neutron', 'gamma'],
+        dx: float = 0.5,
+        dy: float = 0.5,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute the 2-D focal-plane density map.
+
+        Returns (density_map, response_map_2d, density_x, density_y) — all shape (ny, nx).
+        Normalized per source particle (foil_geometric_factor already applied). No yield scaling.
+        density_map is weighted by foil_efficiency; response_map_2d also by detector_sensitivity.
+        """
+        x_positions = output_beam[:, 0] * 100  # m → cm
+        y_positions = output_beam[:, 2] * 100  # m → cm
+        output_energies_MeV = reference_energy * (1 + output_beam[:, 5])
+        total_particles = len(x_positions)
+        
+        sensitivities = self.get_detector_response(
+            energies=output_energies_MeV,
+            particle=particle,
+        )
+        importance_weights = output_beam[:, 7]
+        
+        x_min, x_max = float(np.min(x_positions)), float(np.max(x_positions))
+        y_min, y_max = float(np.min(y_positions)), float(np.max(y_positions))
+        x_coords = np.linspace(x_min, x_max, int((x_max - x_min) / dx) + 1)
+        y_coords = np.linspace(y_min, y_max, int((y_max - y_min) / dy) + 1)
+        X_mesh, Y_mesh = np.meshgrid(x_coords, y_coords)
+        density_map = np.zeros_like(X_mesh)
+        response_map_2d = np.zeros_like(X_mesh)
+        cell_area_cm2 = dx * dy
+        
+        for i in range(total_particles):
+            xi = min(max(int((x_positions[i] - x_min) / dx), 0), density_map.shape[1] - 1)
+            yi = min(max(int((y_positions[i] - y_min) / dy), 0), density_map.shape[0] - 1)
+            density_map[yi, xi] += importance_weights[i]
+            if self.detector_used:
+                response_map_2d[yi, xi] += sensitivities[i] * importance_weights[i]
+        
+        density_map /= (cell_area_cm2 * total_particles)
+        response_map_2d /= (cell_area_cm2 * total_particles)
+        
+        return density_map, response_map_2d, X_mesh, Y_mesh
+    
+    def compute_background(
+        self,
+        particle_yield: float,
+        channel_time_windows: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Integrate time-resolved background into per-channel counts.
+
+        Reads background time series from hodoscope.get_background() and
+        integrates over each channel's time window (or the full window when
+        time-gating is disabled).  Uses fractional bin overlap so windows
+        narrower than a time bin are handled correctly at the edges.
+        
+        Parameters
+            particle_yield: a multiplier on the loaded background levels
+            channel_time_windows: an nx2 array containing the bounds of the time window in each channel
+
+        Returns n_bg, ph_bg, n_bg_std, ph_bg_std — each shape (n_channels,).
+        """
+        if self.use_time_gating and channel_time_windows is None:
+            raise ValueError("you must specify the time windows for this shot if you want to compute time-resolved background")
+        
+        time_bins, n_bg_ts, n_bg_std_ts, ph_bg_ts, ph_bg_std_ts = self.load_background()
+        channel_widths_cm = self.channel_widths * 100
+        channel_heights_cm = self.channel_heights * 100
+        n_ch = len(channel_widths_cm)
+        dt = float(np.median(np.diff(time_bins))) if len(time_bins) > 1 else 1.0
+        _n_std = n_bg_std_ts if n_bg_std_ts is not None else np.zeros_like(n_bg_ts)
+        _ph_std = ph_bg_std_ts if ph_bg_std_ts is not None else np.zeros_like(ph_bg_ts)
+        n_bg = np.zeros(n_ch)
+        ph_bg = np.zeros(n_ch)
+        n_bg_std = np.zeros(n_ch)
+        ph_bg_std = np.zeros(n_ch)
+        for k in range(n_ch):
+            area = channel_widths_cm[k] * channel_heights_cm[k]
+            if self.use_time_gating and not np.isnan(channel_time_windows[k, 0]):
+                t_lo, t_hi = channel_time_windows[k]
+                bin_left = time_bins - dt / 2
+                bin_right = time_bins + dt / 2
+                overlap = (
+                    np.maximum(0.0, np.minimum(bin_right, t_hi) - np.maximum(bin_left, t_lo)) / dt
+                )
+            else:
+                overlap = np.ones(len(time_bins))
+            n_bg[k] = np.dot(n_bg_ts, overlap) * particle_yield * area
+            ph_bg[k] = np.dot(ph_bg_ts, overlap) * particle_yield * area
+            n_bg_std[k] = np.sqrt(np.dot(overlap ** 2, _n_std ** 2)) * particle_yield * area
+            ph_bg_std[k] = np.sqrt(np.dot(overlap ** 2, _ph_std ** 2)) * particle_yield * area
+        return n_bg, ph_bg, n_bg_std, ph_bg_std
+    
     def _load_background_2d(
         self,
         filepath: str
@@ -283,7 +453,7 @@ class Hodoscope:
 
         return time_bins, energy_bins, bg_mean_2d, bg_std_2d
 
-    def get_background(
+    def load_background(
         self,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
@@ -335,13 +505,13 @@ class Hodoscope:
 
         # Contract the energy axis against the detector sensitivity to get energy deposited per
         # unit area per source particle as a function of time [MeV / cm^2 / source].
-        neutron_weight = self.sensitivity['neutron'](neutron_energy_bins) * neutron_energy_bins
-        neutron_background = neutron_bg_mean_2d @ neutron_weight
-        neutron_background_std = np.sqrt((neutron_bg_std_2d ** 2) @ (neutron_weight ** 2))
+        neutron_sensitivity = self.sensitivity['neutron'](neutron_energy_bins) * neutron_energy_bins
+        neutron_background = neutron_bg_mean_2d @ neutron_sensitivity
+        neutron_background_std = np.sqrt((neutron_bg_std_2d ** 2) @ (neutron_sensitivity ** 2))
 
-        photon_weight = self.sensitivity['gamma'](photon_energy_bins) * photon_energy_bins
-        photon_background = photon_bg_mean_2d @ photon_weight
-        photon_background_std = np.sqrt((photon_bg_std_2d ** 2) @ (photon_weight ** 2))
+        photon_sensitivity = self.sensitivity['gamma'](photon_energy_bins) * photon_energy_bins
+        photon_background = photon_bg_mean_2d @ photon_sensitivity
+        photon_background_std = np.sqrt((photon_bg_std_2d ** 2) @ (photon_sensitivity ** 2))
 
         if self.use_time_gating:
             # Return full time-resolved arrays so the caller can apply per-channel time windows.

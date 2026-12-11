@@ -48,7 +48,7 @@ def test_energy_sampling():
     
     # calculate the hodoscope response
     spectrometer.apply_transfer_map()
-    hodoscope_response = analyzer.get_channel_response(particle_yield=1.).signal
+    hodoscope_response = spectrometer.bin_hodoscope_response(particle_yield=1.)[0]
     energy_bins = linspace(10, 18, 41)  # this lines up with the hodoscope bins
     hodoscope_normalization = (hodoscope_response*diff(energy_bins)).sum()
     
@@ -207,7 +207,7 @@ def test_response_matrix():
         spectrometer.generate_monte_carlo_rays(
             energies, spectrum, num_recoil_particles=80_000, executor=executor)
         spectrometer.apply_transfer_map(executor=executor)
-    data_monte_carlo = analyzer.get_channel_response(None).signal
+    data_monte_carlo = spectrometer.bin_hodoscope_response()[0]
 
     plt.figure()
     plt.scatter(arange(1/2, 101), data_matrix_mult, color="C0", label="Matrix multiplication")

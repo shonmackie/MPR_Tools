@@ -369,7 +369,7 @@ class SpectrometerPlotter:
     def plot_position_histogram(
         self,
         filename: Optional[str] = None,
-        incident_particle_yield: Optional[float] = None,
+        incident_particle_yield: float = 1.,
         performance_curve_file: Optional[str] = None,
     ) -> None:
         """
@@ -403,11 +403,8 @@ class SpectrometerPlotter:
         is_dual = self.dual_data is not None
 
         # --- Primary foil HodoscopeResponse ---
-        primary_response = self.performance_analyzer.get_channel_response(incident_particle_yield)
-        signal = primary_response.signal
-        coverage = primary_response.coverage
-        channel_time_windows = primary_response.channel_time_windows
-        signal_std = primary_response.signal_std
+        signal, signal_std, total, channel_time_windows = self.spectrometer.bin_hodoscope_response(incident_particle_yield)
+        coverage = np.where(total > 0, signal / total, 0.0)
         channel_edges = hodoscope.channel_edges * 100  # m to cm
 
         _nz = np.where(signal > 0)[0]
@@ -415,38 +412,35 @@ class SpectrometerPlotter:
 
         # Unpack per-channel background (None when no background files are configured)
         _has_bg = hodoscope.detector_used and hodoscope.neutron_background_file and hodoscope.photon_background_file
-        neutron_bg_per_channel = primary_response.neutron_background if _has_bg else None
-        photon_bg_per_channel = primary_response.photon_background if _has_bg else None
-        neutron_bg_std_per_channel = primary_response.neutron_background_std if _has_bg else None
-        photon_bg_std_per_channel = primary_response.photon_background_std if _has_bg else None
+        if _has_bg:
+            neutron_bg_per_channel, photon_bg_per_channel, neutron_bg_std_per_channel, photon_bg_std_per_channel = hodoscope.compute_background(incident_particle_yield)
+        else:
+            neutron_bg_per_channel, photon_bg_per_channel, neutron_bg_std_per_channel, photon_bg_std_per_channel = None, None, None, None
 
         # Time-resolved background arrays (used only for the S/B overlay in time-gating mode)
         time_bins = neutron_background_vs_time = photon_background_vs_time = None
         neutron_background_std_vs_time = photon_background_std_vs_time = None
         if _has_bg:
             (time_bins, neutron_background_vs_time, neutron_background_std_vs_time,
-             photon_background_vs_time, photon_background_std_vs_time) = hodoscope.get_background()
+             photon_background_vs_time, photon_background_std_vs_time) = hodoscope.load_background()
 
         # --- Secondary foil HodoscopeResponse (dual-foil mode) ---
         signal2 = coverage2 = channel_time_windows2 = channel_edges2 = signal_std2 = None
         neutron_bg_per_channel2 = photon_bg_per_channel2 = None
         neutron_bg_std_per_channel2 = photon_bg_std_per_channel2 = None
         if is_dual:
-            secondary_response = self.dual_data['performance_analyzer'].get_channel_response(
+            signal2, signal_std2, total2, channel_time_windows2 = self.dual_data['spectrometer'].bin_hodoscope_response(
                 incident_particle_yield
             )
-            signal2 = secondary_response.signal
-            coverage2 = secondary_response.coverage
-            channel_time_windows2 = secondary_response.channel_time_windows
-            signal_std2 = secondary_response.signal_std
+            coverage2 = np.where(total2 > 0, signal2 / total2, 0.0)
             hodoscope2 = self.dual_data['spectrometer'].hodoscope
             channel_edges2 = hodoscope2.channel_edges * 100  # m to cm
             _has_bg2 = (hodoscope2.detector_used and hodoscope2.neutron_background_file
                         and hodoscope2.photon_background_file)
-            neutron_bg_per_channel2 = secondary_response.neutron_background if _has_bg2 else None
-            photon_bg_per_channel2 = secondary_response.photon_background if _has_bg2 else None
-            neutron_bg_std_per_channel2 = secondary_response.neutron_background_std if _has_bg2 else None
-            photon_bg_std_per_channel2 = secondary_response.photon_background_std if _has_bg2 else None
+            if _has_bg2:
+                neutron_bg_per_channel2, photon_bg_per_channel2, neutron_bg_std_per_channel2, photon_bg_std_per_channel2 = self.dual_data['spectrometer'].hodoscope.compute_background(incident_particle_yield)
+            else:
+                neutron_bg_per_channel2, photon_bg_per_channel2, neutron_bg_std_per_channel2, photon_bg_std_per_channel2 = None, None, None, None
             _nz2 = np.where(signal2 > 0)[0]
             sig_lo2, sig_hi2 = (_nz2[0], _nz2[-1]) if len(_nz2) else (0, len(signal2) - 1)
 
