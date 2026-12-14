@@ -420,7 +420,7 @@ class DualFoilSpectrometer:
         self,
         particle_yield: float = 1.0,
         time_gate_percentiles: Tuple[float, float] = (0, 100)
-    ) -> dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    ) -> dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """Bin the output beam into hodoscope channels.  This does not include background.
         
         Parameters:
@@ -429,7 +429,6 @@ class DualFoilSpectrometer:
         Returns (signal, unclipped_signal, channel_time_windows) per channel
         signal: weighted by detector_sensitivity.
                 Units: MeV deposited (detector_used=True) or counts (detector_used=False).
-        signal_std: Units: MeV deposited (detector_used=True) or counts (detector_used=False).
         unclipped_signal:  signal summed over all x-accepted particles (denominator for coverage).
         channel_time_windows: shape (n_bins, 2) arrival-time percentile bounds [s]; NaN when use_time_gating is False.
         """

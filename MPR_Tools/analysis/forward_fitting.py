@@ -350,7 +350,6 @@ class SpectrumFitter:
         model: Callable[[np.ndarray], np.ndarray],
         initial_params: Union[np.ndarray, List[float]],
         signal: np.ndarray,
-        signal_std: np.ndarray,
         param_names: Optional[List[str]] = None,
         bounds: Optional[Tuple] = None,
         true_params: Optional[np.ndarray] = None,
@@ -389,8 +388,6 @@ class SpectrumFitter:
             Initial guess at the answer.
         signal : shape (n_channels,), optional
             The amount of signal measured in each signal bin.
-        signal_std : shape (n_channels,)  – Poisson std; NaN when yield is None
-        background : properties (derived sums)
         param_names : display labels (defaults to p0, p1, ...).
         bounds : ``(lower_bounds, upper_bounds)`` for scipy. Use the ``param_bounds``
             returned by the model factory as a starting point.
@@ -410,18 +407,14 @@ class SpectrumFitter:
 
         bounds = (-np.inf, np.inf) if bounds is None else bounds
         lo, hi = bounds
-        valid = signal_std > 0
-        if not np.any(valid):
-            raise ValueError('All channels have signal_std == 0; cannot fit.')
+        useful = self.response_matrix.T @ model(initial_params) > 0
+        if not np.any(useful):
+            raise ValueError("The response matrix seems to be zero everywhere that matters so I don't think we can fit")
         
-        measured_signal_valid = measured_signal[valid]
-        signal_std_valid = signal_std[valid]
-        # Use a local copy of R restricted to valid channels so self.R is never mutated.
-        R_valid = self.response_matrix[:, valid]
-
         def _residuals(params: np.ndarray) -> np.ndarray:
-            predicted = R_valid.T @ model(params)
-            return (predicted - measured_signal_valid) / signal_std_valid
+            predicted = self.response_matrix.T @ model(params) + self.background
+            predicted_std = np.sqrt(predicted / self.sensitivities)
+            return (predicted - signal) / predicted_std
 
         if use_global_optimizer and bounds != (-np.inf, np.inf):
             hi_de = np.where(np.isinf(hi), np.abs(initial_params) * 1e3, hi)
@@ -449,7 +442,7 @@ class SpectrumFitter:
 
         p_opt = opt.x
         # Degrees of freedom: valid channels minus fitted parameters
-        n_dof = max(int(valid.sum()) - len(p_opt), 1)
+        n_dof = max(np.count_nonzero(useful) - len(p_opt), 1)
         chi_sq_total = float(np.sum(opt.fun ** 2))
         chi_sq_reduced = chi_sq_total / n_dof
 
@@ -492,10 +485,9 @@ class SpectrumFitter:
             message=opt.message,
             model_name=getattr(model, 'model_name', ''),
             bin_widths=bw,
-            raw_counts=signal[valid],
-            sigma_counts=signal_std_valid,
-            response_matrix=R_valid,
-            background=self.background[valid],
+            raw_counts=signal,
+            response_matrix=self.response_matrix,
+            background=self.background,
         )
         result.summary(true_params=true_params)
         return result

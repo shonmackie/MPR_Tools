@@ -235,8 +235,10 @@ class Hodoscope:
         reference_energy: float,
         particle: Literal['proton', 'deuteron', 'neutron', 'gamma'],
         recoil_particle_yield: float,
+        add_noise: bool,
+        rng: Optional[np.random.Generator] = None,
         time_gate_percentiles: Tuple[float, float] = (0, 100),
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Bin the output beam into hodoscope channels.  This does not include background.
         
         Parameters:
@@ -251,12 +253,14 @@ class Hodoscope:
             reference_energy: the energy of the central ray in MeV (needed for interpreting output_beam)
             particle: the name of the type of recoil particle
             recoil_particle_yield: the actual number of recoil particles represented by output_beam (any units)
+            add_noise: whether to add Poisson noise (in which case recoil_particle_yield will be interpreted
+                       as an absolute time-integrated number of particles)
+            rng: a random number generator to use for noise
             time_gate_percentiles: breakpoints, expressed as percentiles of the actual recoil particles
         Returns (signal, unclipped_signal, channel_time_windows) per channel
         signal: weighted by detector_sensitivity.
                 Units: MeV deposited (detector_used=True) or counts (detector_used=False).
-        signal_std: Units: MeV deposited (detector_used=True) or counts (detector_used=False).
-        total:  signal summed over all x-accepted particles (denominator for coverage).
+        unclipped_signal: signal summed over all x-accepted particles (denominator for coverage).
         channel_time_windows: shape (n_bins, 2) arrival-time percentile bounds [s]; NaN when use_time_gating is False.
         """
         x_positions = output_beam[:, 0] * 100  # m → cm
@@ -279,14 +283,14 @@ class Hodoscope:
         arrival_times = output_beam[:, 4]  # TODO: no, this is not in seconds
         signal_per_bin = np.zeros(n_bins)
         count_per_bin = np.zeros(n_bins)
-        total_per_bin = np.zeros(n_bins)
+        unclipped_signal_per_bin = np.zeros(n_bins)
         channel_time_windows = np.full((n_bins, 2), np.nan)
         for b in range(n_bins):
             in_bin = bin_indices == b
             accepted = in_bin & (
                 np.abs(y_positions - channel_y_centers_cm[b]) <= bin_heights_cm[b] / 2
             )
-            total_per_bin[b] = np.sum(signal_weights[in_bin])
+            unclipped_signal_per_bin[b] = np.sum(signal_weights[in_bin])
             signal_per_bin[b] = np.sum(signal_weights[accepted])
             count_per_bin[b] = np.sum(particle_weights[accepted])
             if self.use_time_gating:
@@ -295,13 +299,16 @@ class Hodoscope:
                     channel_time_windows[b, 0] = np.percentile(times_in_channel, time_gate_percentiles[0])
                     channel_time_windows[b, 1] = np.percentile(times_in_channel, time_gate_percentiles[1])
         
-        signal_std_per_bin = np.where(
-            count_per_bin > 0,
-            signal_per_bin / np.sqrt(count_per_bin) if self.detector_used else np.sqrt(count_per_bin),
-            np.nan,
-        )
+        if add_noise:
+            if rng is None:
+                raise ValueError("you need to pass a random number generator if you want noise.")
+            if self.detector_used:
+                signal_std = signal_per_bin / np.where(signal_per_bin > 0, np.sqrt(count_per_bin), 1)
+                signal_per_bin = rng.normal(signal_per_bin, signal_std)
+            else:
+                signal_per_bin = rng.poisson(signal_per_bin)
         
-        return signal_per_bin, signal_std_per_bin, total_per_bin, channel_time_windows
+        return signal_per_bin, unclipped_signal_per_bin, channel_time_windows
         
         
     def compute_density_map(
@@ -353,8 +360,10 @@ class Hodoscope:
     def compute_background(
         self,
         particle_yield: float,
+        add_noise: bool,
+        rng: Optional[np.random.Generator] = None,
         channel_time_windows: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """Integrate time-resolved background into per-channel counts.
 
         Reads background time series from hodoscope.get_background() and
@@ -364,9 +373,12 @@ class Hodoscope:
         
         Parameters
             particle_yield: a multiplier on the loaded background levels
+            add_noise: whether to add Poisson noise (in which case recoil_particle_yield will be interpreted
+                       as an absolute time-integrated number of particles)
+            rng: a random number generator to use for noise
             channel_time_windows: an nx2 array containing the bounds of the time window in each channel
 
-        Returns n_bg, ph_bg, n_bg_std, ph_bg_std — each shape (n_channels,).
+        Returns n_bg, ph_bg — each shape (n_channels,).
         """
         if self.use_time_gating and channel_time_windows is None:
             raise ValueError("you must specify the time windows for this shot if you want to compute time-resolved background")
@@ -376,8 +388,6 @@ class Hodoscope:
         channel_heights_cm = self.channel_heights * 100
         n_ch = len(channel_widths_cm)
         dt = float(np.median(np.diff(time_bins))) if len(time_bins) > 1 else 1.0
-        _n_std = n_bg_std_ts if n_bg_std_ts is not None else np.zeros_like(n_bg_ts)
-        _ph_std = ph_bg_std_ts if ph_bg_std_ts is not None else np.zeros_like(ph_bg_ts)
         n_bg = np.zeros(n_ch)
         ph_bg = np.zeros(n_ch)
         n_bg_std = np.zeros(n_ch)
@@ -395,9 +405,16 @@ class Hodoscope:
                 overlap = np.ones(len(time_bins))
             n_bg[k] = np.dot(n_bg_ts, overlap) * particle_yield * area
             ph_bg[k] = np.dot(ph_bg_ts, overlap) * particle_yield * area
-            n_bg_std[k] = np.sqrt(np.dot(overlap ** 2, _n_std ** 2)) * particle_yield * area
-            ph_bg_std[k] = np.sqrt(np.dot(overlap ** 2, _ph_std ** 2)) * particle_yield * area
-        return n_bg, ph_bg, n_bg_std, ph_bg_std
+            n_bg_std[k] = np.sqrt(np.dot(overlap ** 2, n_bg_std_ts ** 2)) * particle_yield * area
+            ph_bg_std[k] = np.sqrt(np.dot(overlap ** 2, ph_bg_std_ts ** 2)) * particle_yield * area
+        
+        if add_noise:
+            if rng is None:
+                raise ValueError("you need to pass a random number generator if you want noise.")
+            n_bg = rng.normal(n_bg, n_bg_std)
+            ph_bg = rng.normal(ph_bg, ph_bg_std)
+        
+        return n_bg, ph_bg
     
     def _load_background_2d(
         self,

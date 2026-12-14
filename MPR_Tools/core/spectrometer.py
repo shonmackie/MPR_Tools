@@ -489,26 +489,40 @@ class MPRSpectrometer:
     def bin_hodoscope_response(
         self,
         particle_yield: float = 1.0,
+        add_noise: bool = False,
+        add_background: bool = False,
+        random_seed: int = 43,
         time_gate_percentiles: Tuple[float, float] = (0, 100)
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Bin the output beam into hodoscope channels.  This does not include background.
         
         Parameters:
             particle_yield: number of incident particles (any units)
+            add_noise: whether to add Poisson noise (in which case recoil_particle_yield will be interpreted
+                       as an absolute time-integrated number of particles)
+            add_background: whether to include background
+            random_seed: a random seed to use if adding noise
             time_gate_percentiles: breakpoints, expressed as percentiles of the actual recoil particles
         Returns (signal, unclipped_signal, channel_time_windows) per channel
         signal: weighted by detector_sensitivity.
                 Units: MeV deposited (detector_used=True) or counts (detector_used=False).
-        signal_std: Units: MeV deposited (detector_used=True) or counts (detector_used=False).
         total:  signal summed over all x-accepted particles (denominator for coverage).
         channel_time_windows: shape (n_bins, 2) arrival-time percentile bounds [s]; NaN when use_time_gating is False.
         """
-        signal, signal_std, total, channel_time_windows = self.hodoscope.bin_to_channels(
+        rng = np.random.default_rng(random_seed) if add_noise else None
+        
+        signal, unclipped_signal, channel_time_windows = self.hodoscope.bin_to_channels(
             self.output_beam, self.reference_energy, self.conversion_foil.particle,
             recoil_particle_yield=particle_yield * self.beam_efficiency,
+            add_noise=add_noise, rng=rng,
             time_gate_percentiles=time_gate_percentiles)
-
-        return signal, signal_std, total, channel_time_windows
+        
+        if add_background:
+            neutron_background, photon_background = self.hodoscope.compute_background(
+                particle_yield, add_noise, rng)
+            signal = signal + neutron_background + photon_background
+        
+        return signal, unclipped_signal, channel_time_windows
 
 
     def get_system_summary(self) -> dict:

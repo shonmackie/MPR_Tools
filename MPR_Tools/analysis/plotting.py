@@ -403,8 +403,8 @@ class SpectrometerPlotter:
         is_dual = self.dual_data is not None
 
         # --- Primary foil HodoscopeResponse ---
-        signal, signal_std, total, channel_time_windows = self.spectrometer.bin_hodoscope_response(incident_particle_yield)
-        coverage = np.where(total > 0, signal / total, 0.0)
+        signal, unclipped_signal, channel_time_windows = self.spectrometer.bin_hodoscope_response(incident_particle_yield)
+        coverage = np.where(unclipped_signal > 0, signal / unclipped_signal, 0.0)
         channel_edges = hodoscope.channel_edges * 100  # m to cm
 
         _nz = np.where(signal > 0)[0]
@@ -429,10 +429,10 @@ class SpectrometerPlotter:
         neutron_bg_per_channel2 = photon_bg_per_channel2 = None
         neutron_bg_std_per_channel2 = photon_bg_std_per_channel2 = None
         if is_dual:
-            signal2, signal_std2, total2, channel_time_windows2 = self.dual_data['spectrometer'].bin_hodoscope_response(
+            signal2, unclipped_signal2, channel_time_windows2 = self.dual_data['spectrometer'].bin_hodoscope_response(
                 incident_particle_yield
             )
-            coverage2 = np.where(total2 > 0, signal2 / total2, 0.0)
+            coverage2 = np.where(unclipped_signal2 > 0, signal2 / unclipped_signal2, 0.0)
             hodoscope2 = self.dual_data['spectrometer'].hodoscope
             channel_edges2 = hodoscope2.channel_edges * 100  # m to cm
             _has_bg2 = (hodoscope2.detector_used and hodoscope2.neutron_background_file
@@ -446,9 +446,7 @@ class SpectrometerPlotter:
 
         # --- Trim all arrays to the nonzero signal region ---
         signal = signal[sig_lo:sig_hi + 1]
-        signal_std = signal_std[sig_lo:sig_hi + 1]
         coverage = coverage[sig_lo:sig_hi + 1]
-        channel_time_windows = channel_time_windows[sig_lo:sig_hi + 1]
         channel_edges = channel_edges[sig_lo:sig_hi + 2]
         if neutron_bg_per_channel is not None:
             neutron_bg_per_channel = neutron_bg_per_channel[sig_lo:sig_hi + 1]
@@ -457,9 +455,7 @@ class SpectrometerPlotter:
             photon_bg_std_per_channel = photon_bg_std_per_channel[sig_lo:sig_hi + 1]
         if is_dual:
             signal2 = signal2[sig_lo2:sig_hi2 + 1]
-            signal_std2 = signal_std2[sig_lo2:sig_hi2 + 1]
             coverage2 = coverage2[sig_lo2:sig_hi2 + 1]
-            channel_time_windows2 = channel_time_windows2[sig_lo2:sig_hi2 + 1]
             channel_edges2 = channel_edges2[sig_lo2:sig_hi2 + 2]
             if neutron_bg_per_channel2 is not None:
                 neutron_bg_per_channel2 = neutron_bg_per_channel2[sig_lo2:sig_hi2 + 1]
@@ -561,13 +557,9 @@ class SpectrometerPlotter:
         def _step(ax, edges, values, **kwargs):
             return ax.step(edges, np.append(values, values[-1]), where='pre', **kwargs)[0]
 
-        def _step_band(ax, edges, values, sigma, color, alpha=0.25):
+        def _step_band(ax, edges, values, color):
             """Draw a +/-1 sigma shaded band around a step-function line."""
-            if np.all(np.isnan(sigma)):
-                return
-            y_lo = np.append(values - sigma, (values - sigma)[-1])
-            y_hi = np.append(values + sigma, (values + sigma)[-1])
-            ax.fill_between(edges, y_lo, y_hi, step='pre', color=color, alpha=alpha, linewidth=0)
+            ax.stairs(values, edges, color=color)
 
         # Plot 1: counts
         # In dual-foil mode background labels distinguish the CH2 and CD2 halves.
@@ -578,19 +570,19 @@ class SpectrometerPlotter:
         signal_std2 = signal_std2 if signal2 is not None else None
         if is_dual:
             fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
-            _step_band(ax_top, channel_edges, signal, signal_std, color=self.primary_color)
+            _step_band(ax_top, channel_edges, signal, color=self.primary_color)
             _step(ax_top, channel_edges, signal,
                   color=self.primary_color, label=particle_label, linewidth=3)
             if neutron_bg_per_channel is not None:
                 if neutron_bg_std_per_channel is not None:
                     _step_band(ax_top, channel_edges, neutron_bg_per_channel,
-                               neutron_bg_std_per_channel, color='tab:green')
+                               color='tab:green')
                 _step(ax_top, channel_edges, neutron_bg_per_channel,
                       color='tab:green', label='neutron', linewidth=3)
             if photon_bg_per_channel is not None:
                 if photon_bg_std_per_channel is not None:
                     _step_band(ax_top, channel_edges, photon_bg_per_channel,
-                               photon_bg_std_per_channel, color='tab:purple')
+                               color='tab:purple')
                 _step(ax_top, channel_edges, photon_bg_per_channel,
                       color='tab:purple', label='photon', linewidth=3)
             ax_top.set_yscale('log')
@@ -607,7 +599,7 @@ class SpectrometerPlotter:
             _add_energy_axis(ax_top, which='primary')
 
             if signal2 is not None:
-                _step_band(ax_bot, channel_edges2, signal2, signal_std2,
+                _step_band(ax_bot, channel_edges2, signal2,
                            color=self.dual_data['secondary_color'])
                 _step(ax_bot, channel_edges2, signal2,
                       color=self.dual_data['secondary_color'],
@@ -615,13 +607,13 @@ class SpectrometerPlotter:
             if neutron_bg_per_channel2 is not None:
                 if neutron_bg_std_per_channel2 is not None:
                     _step_band(ax_bot, channel_edges2, neutron_bg_per_channel2,
-                               neutron_bg_std_per_channel2, color='tab:green')
+                               color='tab:green')
                 _step(ax_bot, channel_edges2, neutron_bg_per_channel2,
                       color='tab:green', label='neutron', linewidth=3)
             if photon_bg_per_channel2 is not None:
                 if photon_bg_std_per_channel2 is not None:
                     _step_band(ax_bot, channel_edges2, photon_bg_per_channel2,
-                               photon_bg_std_per_channel2, color='tab:purple')
+                               color='tab:purple')
                 _step(ax_bot, channel_edges2, photon_bg_per_channel2,
                       color='tab:purple', label='photon', linewidth=3)
             ax_bot.set_yscale('log')
@@ -645,19 +637,19 @@ class SpectrometerPlotter:
             plt.close(fig)
         else:
             fig, ax_counts = plt.subplots(figsize=(10, 4))
-            _step_band(ax_counts, channel_edges, signal, signal_std, color=self.primary_color)
+            _step_band(ax_counts, channel_edges, signal, color=self.primary_color)
             _step(ax_counts, channel_edges, signal,
                   color=self.primary_color, label=particle_label, linewidth=3)
             if neutron_bg_per_channel is not None:
                 if neutron_bg_std_per_channel is not None:
                     _step_band(ax_counts, channel_edges, neutron_bg_per_channel,
-                               neutron_bg_std_per_channel, color='tab:green')
+                               color='tab:green')
                 _step(ax_counts, channel_edges, neutron_bg_per_channel,
                       color='tab:green', label='neutron', linewidth=3)
             if photon_bg_per_channel is not None:
                 if photon_bg_std_per_channel is not None:
                     _step_band(ax_counts, channel_edges, photon_bg_per_channel,
-                               photon_bg_std_per_channel, color='tab:purple')
+                               color='tab:purple')
                 _step(ax_counts, channel_edges, photon_bg_per_channel,
                       color='tab:purple', label='photon', linewidth=3)
             ax_counts.set_yscale('log')

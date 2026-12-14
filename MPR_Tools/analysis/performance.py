@@ -394,7 +394,7 @@ class PerformanceAnalyzer:
                     executor=executor,
                     max_workers=max_workers,
                 )
-                signal, _, _, _ = spec.bin_hodoscope_response()
+                signal, _, _ = spec.bin_hodoscope_response()
                 R[i, :] = signal
 
             bin_edges_cm = spec.hodoscope.channel_edges * 100  # m → cm
