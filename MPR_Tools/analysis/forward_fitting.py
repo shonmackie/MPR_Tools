@@ -4,19 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
-if TYPE_CHECKING:
-    from .performance import HodoscopeResponse
 from scipy.interpolate import LinearNDInterpolator
 from scipy.optimize import differential_evolution, least_squares
 
 
 def ballabio_model(
     energy_grid: np.ndarray,
-    foil_geometric_factor: float = 1.0,
     n_t: float = 0.5,
     n_d: float = 0.5,
     n_h: float = 0.0,
@@ -34,14 +31,12 @@ def ballabio_model(
     ----------
     energy_grid : shape (n_energies,)
         Incident particle energies [MeV].
-    foil_geometric_factor : float
-        Defaults to 1.0.
     n_t, n_d, n_h : float
         Fuel number fractions. Default is 50/50 DT.
 
     Returns
     -------
-    model : callable ``params -> spectrum``
+    model : callable ``params -> spectrum [counts per energy point]``
         Fitting model passed to ``SpectrumFitter.fit()``.
     components_model : callable ``params -> dict[str, ndarray]``
         Keys: 'Primary', 'Downscatter', 'AKN'. 
@@ -81,15 +76,15 @@ def ballabio_model(
             + dE
         )
         sigma = 75.2749665 * np.sqrt(Tion) / 1000.0
-        return I * foil_geometric_factor * np.exp(-0.5 * ((energy_grid - Emean) / sigma) ** 2) / (np.sqrt(2 * np.pi) * sigma) * bw
+        return I * np.exp(-0.5 * ((energy_grid - Emean) / sigma) ** 2) / (np.sqrt(2 * np.pi) * sigma)
 
     def _downscatter(I: float, rhoR: float) -> np.ndarray:
-        return I * foil_geometric_factor * rhoR * fs * bw
+        return I * rhoR * fs
 
     def _akn(I: float, Y_akn_rel: float, lam: float, mask: np.ndarray) -> np.ndarray:
         return np.where(
             mask,
-            (I * foil_geometric_factor * Y_akn_rel / lam) * np.exp(-(energy_grid - _EC_AKN) / lam) * bw,
+            (I * Y_akn_rel / lam) * np.exp(-(energy_grid - _EC_AKN) / lam),
             0.0,
         )
 
@@ -112,7 +107,6 @@ def nonstop_model(
     excel_path: Union[str, Path],
     energy_grid: np.ndarray,
     param_columns: Optional[List[str]] = None,
-    foil_geometric_factor: float = 1.0,
 ) -> Tuple[
     Callable[[np.ndarray], np.ndarray],
     Callable[[np.ndarray], Dict[str, np.ndarray]],
@@ -141,8 +135,6 @@ def nonstop_model(
     param_columns : list[str], optional
         Summary-sheet columns to use as physical parameters. Defaults to
         ``['T_ion_keV', 'DT_rhoR_gcm2', 'Liner_rhoR_gcm2', 'BR_Tcm']``.
-    foil_geometric_factor : float
-        Multiplied with I for absolute scaling.
 
     Returns
     -------
@@ -209,13 +201,13 @@ def nonstop_model(
     def model(params: np.ndarray) -> np.ndarray:
         I = params[0]
         comps = _eval_components(params[1:])
-        return I * foil_geometric_factor * np.sum(list(comps.values()), axis=0)
+        return I * np.sum(list(comps.values()), axis=0)
     model.model_name = 'NONSTOP'  # type: ignore[attr-defined]
 
     def components_model(params: np.ndarray) -> Dict[str, np.ndarray]:
         I = params[0]
         comps = _eval_components(params[1:])
-        return {k: I * foil_geometric_factor * v for k, v in comps.items()}
+        return {k: I * v for k, v in comps.items()}
 
     param_names = ['I'] + [col.replace('_', ' ') for col in param_columns]
     param_bounds = (
@@ -285,108 +277,113 @@ class ForwardFittingResult:
 
 
 class SpectrumFitter:
-    """Forward-fitting solver: fits a parametric spectral model to hodoscope counts.
-
-    The forward model is  N_k = sum_i R[i,k] * f(params)_i  (+ background),  where:
-      - N_k         : measured signal in channel k
-      - R[i,k]      : instrument response matrix
-      - f(params)_i : parametric model spectrum - a user-supplied callable
-
-    The user provides any callable ``model(params) -> spectrum`` that maps a parameter
-    vector to an incident spectrum on the instrument's energy grid. The fitter adjusts
-    params to minimize the weighted residuals via scipy's trust-region least squares.
-
-    Parameter uncertainties are estimated from the Jacobian at the solution:
-    ``cov = pinv(J^T J) * reduced_chi_square``. Spectrum uncertainties are propagated
-    from parameter covariance via finite-difference derivatives of the model.
-
-    After fitting, call ``components_model(result.params)`` (returned by the model
-    factory) to decompose the fitted spectrum into its constituent parts for plotting.
-
-    Parameters
-    ----------
-    response : HodoscopeResponse or dict[str, HodoscopeResponse]
-        Single response object for single-foil setups, or a dict mapping foil
-        material name to HodoscopeResponse for dual-foil setups (matrices are
-        stacked column-wise).  Each response must have ``response_matrix`` and
-        ``energy_grid`` set (use ``PerformanceAnalyzer.get_channel_response()``).
-    """
-
     def __init__(
         self,
-        response: Union[HodoscopeResponse, Dict[str, HodoscopeResponse]],
-    ) -> None:
-
-        if isinstance(response, dict):
-            responses = list(response.values())
-            R_list = [resp.response_matrix for resp in responses]
-            if any(R is None for R in R_list):
-                raise ValueError(
-                    'All HodoscopeResponse objects in a dual-foil dict must have '
-                    'response_matrix set.'
-                )
-            self.R = np.hstack(R_list)
-            self.energy_grid = responses[0].energy_grid
-            self._signal = np.concatenate([resp.signal for resp in responses])
-            self._signal_std = np.concatenate([resp.signal_std for resp in responses])
-            self._background = np.concatenate([resp.background for resp in responses])
-            self._background_std = np.concatenate([resp.background_std for resp in responses])
+        energy_grid: np.ndarray,
+        response_matrix: np.ndarray,
+        background: Optional[np.ndarray] = None,
+        sensitivities: Optional[np.ndarray] = None,
+    ):
+        """fits a parametric spectral model to measured hodoscope counts.
+    
+        Minimises the standard weighted chi-squared:
+                chi^2 = sum_k [N_k - d_k]^2 / N_k
+                N = R^T f(params) + background
+          - d_k       : measured signal in channel k
+          - R         : instrument response matrix
+          - f(params) : parametric model spectrum - a user-supplied callable
+          - background: expected background spectrum
+        
+        The user provides any callable ``model(params) -> spectrum`` that maps a parameter
+        vector to an incident spectrum on the instrument's energy grid. The fitter adjusts
+        params to minimize the weighted residuals via scipy's trust-region least squares.
+        
+        Parameter uncertainties are estimated from the Jacobian at the solution
+        using the Gauss-Newton approximation:
+                cov = pinv(J^T J) * chi^2/n
+        which is exact in the linear limit and approximate otherwise.
+        Spectrum uncertainties are propagated from parameter covariance via
+        finite-difference derivatives of the model.
+        
+        Parameters
+        ----------
+        energy_grid : Incident energy axis [MeV] paired with response_matrix.
+        response_matrix : Pre-built instrument response matrix.  Each row is an incident energy and each column is a hodoscope channel.
+        background : Expected signal due to ambient neutrons and photons.
+        sensitivities : The amount of signal expected per count in each signal bin (assumed 1 if not specified).
+        """
+        self.energy_grid = energy_grid
+        self.response_matrix = response_matrix
+        if background is not None:
+            self.background = background
         else:
-            if response.response_matrix is None:
-                raise ValueError(
-                    'HodoscopeResponse must have response_matrix set to use SpectrumFitter.'
-                )
-            self.R = response.response_matrix
-            self.energy_grid = response.energy_grid
-            self._signal = response.signal
-            self._signal_std = response.signal_std
-            self._background = response.background
-            self._background_std = response.background_std
-
-        if self.energy_grid is None:
-            raise ValueError('energy_grid must be set in HodoscopeResponse.')
-        if self.R.shape[0] != len(self.energy_grid):
+            self.background = np.zeros(self.response_matrix.shape[1])
+        if sensitivities is not None:
+            self.sensitivities = sensitivities
+        else:
+            self.sensitivities = np.ones(self.response_matrix.shape[1])
+        
+        if self.response_matrix.shape[0] != len(self.energy_grid):
             raise ValueError(
-                f'response_matrix has {self.R.shape[0]} rows but '
+                f'response_matrix has {self.response_matrix.shape[0]} rows but '
                 f'energy_grid has {len(self.energy_grid)} entries.'
             )
-
-    def fit(
+        if self.response_matrix.shape[1] != len(self.background):
+            raise ValueError(
+                f'response_matrix has {self.response_matrix.shape[1]} columns but '
+                f'background has {len(self.background)} entries.'
+            )
+        if self.response_matrix.shape[1] != len(self.sensitivities):
+            raise ValueError(
+                f'response_matrix has {self.response_matrix.shape[1]} columns but '
+                f'sensitivities has {len(self.sensitivities)} entries.'
+            )
+    
+    def fit_spectrum(
         self,
         model: Callable[[np.ndarray], np.ndarray],
         initial_params: Union[np.ndarray, List[float]],
-        signal: Optional[np.ndarray] = None,
+        signal: np.ndarray,
         param_names: Optional[List[str]] = None,
         bounds: Optional[Tuple] = None,
         true_params: Optional[np.ndarray] = None,
         use_global_optimizer: bool = False,
-    ) -> ForwardFittingResult:
-        """Fit a parametric model to measured hodoscope counts.
-
+    ):
+        """Fit a parametric spectral model to measured hodoscope counts.
+    
         Minimises the standard weighted chi-squared:
-            chi^2 = sum_k [(R^T f(params))_k - d_k]^2 / sigma_k^2
-
-        Channels with sigma_k == 0 are excluded from the fit.
-        Parameter uncertainties are the Gauss-Newton approximation:
-            cov = pinv(J^T J) * chi^2_nu
+                chi^2 = sum_k [N_k - d_k]^2 / N_k
+                N = R^T f(params) + background
+          - d_k       : measured signal in channel k
+          - R         : instrument response matrix
+          - f(params) : parametric model spectrum - a user-supplied callable
+          - background: expected background spectrum
+        
+        The user provides any callable ``model(params) -> spectrum`` that maps a parameter
+        vector to an incident spectrum on the instrument's energy grid. The fitter adjusts
+        params to minimize the weighted residuals via scipy's trust-region least squares.
+        
+        Parameter uncertainties are estimated from the Jacobian at the solution
+        using the Gauss-Newton approximation:
+                cov = pinv(J^T J) * chi^2/n
         which is exact in the linear limit and approximate otherwise.
-
-        Signal, background, and per-channel sigma are taken from the
-        HodoscopeResponse passed to the constructor.  Pass ``signal`` to
-        override (e.g. when fitting a synthetic count vector).
-
+        Spectrum uncertainties are propagated from parameter covariance via
+        finite-difference derivatives of the model.
+        
         Parameters
         ----------
         model : callable ``params -> spectrum``
             Returns the incident spectrum on ``self.energy_grid``.
             Use the first element of any model factory's return tuple.
         initial_params : shape (n_params,)
+            Initial guess at the answer.
         signal : shape (n_channels,), optional
-            Override the signal stored in the HodoscopeResponse.  Useful for
-            testing with synthetic count vectors.
+            The amount of signal measured in each signal bin.
         param_names : display labels (defaults to p0, p1, ...).
         bounds : ``(lower_bounds, upper_bounds)`` for scipy. Use the ``param_bounds``
             returned by the model factory as a starting point.
+        true_params : The correct answer, if known, to compare to.
+        use_global_optimizer : Whether to use differential evolution in addition to Scipy's trust-region algorithm.
 
         Returns
         -------
@@ -394,41 +391,30 @@ class SpectrumFitter:
             Call ``components_model(result.params)`` on the factory's second return
             value to decompose the fitted spectrum for plotting.
         """
-        if signal is not None:
-            # Explicit signal override: treat as net signal, no background subtraction.
-            # Useful for synthetic count vectors (e.g. R.T @ f_true) that carry no background.
-            bg = None
-            signal_std = np.sqrt(np.maximum(signal, 1.0))
-        else:
-            # Use stored signal from response.  Background (if any) is subtracted so the
-            # fitter sees the net signal.  Signal should be raw counts (signal + background)
-            # when using this path with real data.
-            signal = self._signal
-            bg = self._background
-            signal_std = self._signal_std
-
-        if bg is not None:
-            measured_signal = signal - bg
-        else:
-            measured_signal = signal.copy()
+        if len(initial_params) > np.shape(self.response_matrix)[1]:
+            raise ValueError(
+                f"This problem is ill-posed ({len(initial_params)} parameters but only "
+                f"{np.shape(self.response_matrix)[1]} measurements), and I don't have enough "
+                f"information to do meaningful regularization, so I will not attempt it.")
 
         if param_names is None:
             param_names = [f'p{i}' for i in range(len(initial_params))]
 
         bounds = (-np.inf, np.inf) if bounds is None else bounds
-        lo, hi = bounds[0], bounds[1]
-        valid = signal_std > 0
-        if not np.any(valid):
-            raise ValueError('All channels have signal_std == 0; cannot fit.')
-
-        measured_signal_valid = measured_signal[valid]
-        signal_std_valid = signal_std[valid]
-        # Use a local copy of R restricted to valid channels so self.R is never mutated.
-        R_valid = self.R[:, valid]
-
+        lo, hi = bounds
+        useful = self.response_matrix.T @ model(initial_params) > 0
+        if not np.any(useful):
+            raise ValueError("The response matrix seems to be zero everywhere that matters so I don't think we can fit")
+        
+        signal = signal[useful]
+        response_matrix = self.response_matrix[:, useful]
+        background = self.background[useful]
+        sensitivities = self.sensitivities[useful]
+        
         def _residuals(params: np.ndarray) -> np.ndarray:
-            predicted = R_valid.T @ model(params)
-            return (predicted - measured_signal_valid) / signal_std_valid
+            predicted = response_matrix.T @ model(params) + background
+            predicted_std = np.sqrt(predicted / sensitivities)
+            return (predicted - signal) / predicted_std
 
         if use_global_optimizer and bounds != (-np.inf, np.inf):
             hi_de = np.where(np.isinf(hi), np.abs(initial_params) * 1e3, hi)
@@ -456,14 +442,16 @@ class SpectrumFitter:
 
         p_opt = opt.x
         # Degrees of freedom: valid channels minus fitted parameters
-        n_dof = max(int(valid.sum()) - len(p_opt), 1)
+        n_dof = max(np.count_nonzero(useful) - len(p_opt), 1)
         chi_sq_total = float(np.sum(opt.fun ** 2))
         chi_sq_reduced = chi_sq_total / n_dof
 
         # Find the parameter uncertainties from the Jacobian at the solution
-        J = opt.jac  # (n_ch, n_params)
+        J = opt.jac
+        param_scale = 1/np.sqrt(np.mean(J**2, axis=0))  # operate in normalized parameter space to avoid roundoff
+        J = J * param_scale[np.newaxis, :]  # (n_ch, n_params)
         # Scale the covariance by the reduced chi-square
-        cov = np.linalg.pinv(J.T @ J) * chi_sq_reduced
+        cov = np.linalg.pinv(J.T @ J) * chi_sq_reduced * param_scale[:, np.newaxis] * param_scale[np.newaxis, :]
         param_uncertainties = np.sqrt(np.maximum(np.diag(cov), 0.0))
 
         # Find the spectrum uncertainties
@@ -499,10 +487,9 @@ class SpectrumFitter:
             message=opt.message,
             model_name=getattr(model, 'model_name', ''),
             bin_widths=bw,
-            raw_counts=signal[valid],
-            sigma_counts=signal_std_valid,
-            response_matrix=R_valid,
-            background=bg[valid] if bg is not None else None,
+            raw_counts=signal,
+            response_matrix=response_matrix,
+            background=background,
         )
         result.summary(true_params=true_params)
         return result
@@ -550,9 +537,7 @@ def compute_spectrum_data_points(
     energy_grid = result.energy_grid  # (n_energies,)
     raw_counts = result.raw_counts    # (n_valid_channels,)
     sigma = result.sigma_counts       # (n_valid_channels,)
-    bg = result.background if result.background is not None else np.zeros(len(raw_counts))
-
-    n_channels = R.shape[1]
+    bg = result.background
 
     # Per-channel weighted mean and rms energy from the response matrix columns.
     col_sums = R.sum(axis=0)  # (n_valid_channels,) - total response per channel

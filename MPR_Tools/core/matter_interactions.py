@@ -539,16 +539,16 @@ class ContinuousProbabilityDistribution:
 
 
 class DiscreteProbabilityDistribution:
-    def __init__(self, values: np.ndarray, probabilities: np.ndarray):
+    def __init__(self, values: np.ndarray, probability_masses: np.ndarray):
         """
         A one-dimensional discrete probability distribution with explicitly tabulated probabilities
         
         Args:
             values: The values of the random variable at which the probability density is defined
-            probabilities: The probability of each given value (it does not need to be normalized)
+            probability_masses: The probability of each given value (it does not need to be normalized)
         """
         self.values = values
-        self.probabilities = probabilities/probabilities.sum()
+        self.probabilities = probability_masses / probability_masses.sum()
 
     def draw(self, rng: np.random.Generator):
         """

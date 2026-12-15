@@ -33,6 +33,7 @@ class ConversionFoil:
         foil_material: Literal['CH2', 'CD2', 'LiH', 'Be', 'B'] = 'CH2',
         particle: Optional[str] = None,
         aperture_type: Literal['circ', 'rect'] = 'circ',
+        geometric_factor: float = 1.0,
     ):
         """
         Initialize conversion foil system.
@@ -48,6 +49,9 @@ class ConversionFoil:
             foil_material: Foil material to use ('CH2' or 'CD2')
             particle: Recoil particle species to use (or None to infer from the foil material)
             aperture_type: Type of aperture ('circ' or 'rect')
+            geometric_factor: A number to be multiplied by the efficiency (e.g. if the particle source is a tiny plasma
+                              and you want the efficiency to be per-particle-emitted-by-the-plasma rather than
+                              per-particle-incident-on-the-foil, then you can put Omega_foil/4pi here).
         """
         print('Initializing conversion foil...')
 
@@ -73,6 +77,7 @@ class ConversionFoil:
             raise ValueError(f"Unsupported aperture_type: {aperture_type!r}. Use 'circ' or 'rect'.")
 
         self.aperture_type = aperture_type
+        self.geometric_factor = geometric_factor
         
         # Load particle densities
         self.foil_material = foil_material
@@ -453,7 +458,7 @@ class ConversionFoil:
          
         geometric_efficiency = accepted_weight / generated_weight / angular_factor
     
-        return beam, scattering_efficiency, geometric_efficiency
+        return beam, self.geometric_factor * scattering_efficiency, geometric_efficiency
         
     # Class method worker function (used with multiprocessing)
     def _generate_batch_worker(

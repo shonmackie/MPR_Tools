@@ -1,6 +1,6 @@
 from concurrent.futures import Executor
 import os
-from typing import Optional, Literal
+from typing import Optional, Literal, Tuple
 import numpy as np
 import pandas as pd
 
@@ -33,7 +33,7 @@ class DualFoilSpectrometer:
         cd2_max_energy: float,
         hodoscope_ch2: Hodoscope,
         hodoscope_cd2: Hodoscope,
-        foil_geometric_factor: Optional[float] = None,
+        foil_geometric_factor: float = 1.0,
         target_to_foil_distance: Optional[float] = None,
         burn_duration: Optional[float] = None,
         central_ray_length: Optional[float] = None,
@@ -97,11 +97,11 @@ class DualFoilSpectrometer:
             aperture_width=aperture_width,
             aperture_height=aperture_height,
             aperture_type=aperture_type,
+            geometric_factor=foil_geometric_factor / 2.,  # Divide by 2 since each foil covers half the area
             **shared_foil_kwargs
         )
         shared_spec_kwargs = dict(
             run_directory=run_directory,
-            foil_geometric_factor=foil_geometric_factor / 2 if foil_geometric_factor is not None else None,  # Divide by 2 since each foil covers half the area
             target_to_foil_distance=target_to_foil_distance,
             burn_duration=burn_duration,
             central_ray_length=central_ray_length,
@@ -132,8 +132,10 @@ class DualFoilSpectrometer:
         )
         
         # Combined beam storage
-        self.combined_incident_beam = np.zeros(0)
-        self.combined_output_beam = np.zeros(0)
+        # columns: x0, p_x_relative, y0, p_y_relative, foil_time, energy_relative, incident_energy, weight, species
+        self.combined_incident_beam = np.zeros((0, 9))
+        # columns: x0, p_x_relative, y0, p_y_relative, detector_time, energy_relative, weight, species
+        self.combined_output_beam = np.zeros((0, 8))
 
         print('\n' + '='*70)
         print('Dual-Foil MPR Spectrometer initialization complete!')
@@ -368,7 +370,8 @@ class DualFoilSpectrometer:
             'p_y_relative': self.combined_output_beam[:, 3],
             'detector_time': self.combined_output_beam[:, 4],
             'energy_relative': self.combined_output_beam[:, 5],
-            'particle_type': self.combined_output_beam[:, 6].astype(int)  # 1=proton, 2=deuteron
+            'importance_weight': self.combined_output_beam[:, 6],
+            'particle_type': self.combined_output_beam[:, 7].astype(int)  # 1=proton, 2=deuteron
         })
         df.to_csv(filepath, index=False)
         print(f'Combined output beam saved to {filepath}')
@@ -405,10 +408,33 @@ class DualFoilSpectrometer:
         self.spec_cd2.input_beam = self.combined_input_beam[deuteron_mask_in, :8]
         
         # Split by particle type
-        proton_mask_out = self.combined_output_beam[:, 6] == 1
-        deuteron_mask_out = self.combined_output_beam[:, 6] == 2
+        proton_mask_out = self.combined_output_beam[:, 7] == 1
+        deuteron_mask_out = self.combined_output_beam[:, 7] == 2
 
-        self.spec_ch2.output_beam = self.combined_output_beam[proton_mask_out, :6]
-        self.spec_cd2.output_beam = self.combined_output_beam[deuteron_mask_out, :6]
+        self.spec_ch2.output_beam = self.combined_output_beam[proton_mask_out, :7]
+        self.spec_cd2.output_beam = self.combined_output_beam[deuteron_mask_out, :7]
         
         print(f'Read {len(self.spec_ch2.input_beam)} protons and {len(self.spec_cd2.input_beam)} deuterons from combined beams')
+
+    def bin_hodoscope_response(
+        self,
+        particle_yield: float = 1.0,
+        time_gate_percentiles: Tuple[float, float] = (0, 100)
+    ) -> dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Bin the output beam into hodoscope channels.  This does not include background.
+        
+        Parameters:
+            particle_yield: number of incident particles (any units)
+            time_gate_percentiles: breakpoints, expressed as percentiles of the actual recoil particles
+        Returns (signal, unclipped_signal, channel_time_windows) per channel
+        signal: weighted by detector_sensitivity.
+                Units: MeV deposited (detector_used=True) or counts (detector_used=False).
+        unclipped_signal:  signal summed over all x-accepted particles (denominator for coverage).
+        channel_time_windows: shape (n_bins, 2) arrival-time percentile bounds [s]; NaN when use_time_gating is False.
+        """
+        responses = {}
+        for spec in [self.spec_ch2, self.spec_cd2]:
+            responses[spec.conversion_foil.foil_material] = spec.bin_hodoscope_response(
+                particle_yield=particle_yield,
+                time_gate_percentiles=time_gate_percentiles)
+        return responses

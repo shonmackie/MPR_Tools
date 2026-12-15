@@ -31,7 +31,6 @@ class MPRSpectrometer:
         max_energy: float,
         hodoscope: Hodoscope,
         run_directory: str = '.',
-        foil_geometric_factor: Optional[float] = None,
         target_to_foil_distance: Optional[float] = None,
         burn_duration: Optional[float] = None,
         central_ray_length: Optional[float] = None,
@@ -47,7 +46,6 @@ class MPRSpectrometer:
             max_energy: Maximum recoil particle acceptance energy in MeV
             hodoscope: Hodoscope detector system
             run_directory: Directory for saving run data and figures
-            foil_geometric_factor: Geometric factor normalizing the response to account for fraction of incident particles subtended by the foil from the source.
             target_to_foil_distance: Distance from neutron source to foil in meters. When provided,
                                      the arrival time at the foil is calculated from the incident
                                      particle's energy and mass. If None, arrival time is set to 0.
@@ -63,7 +61,6 @@ class MPRSpectrometer:
         self.min_energy = min_energy
         self.max_energy = max_energy
         self.hodoscope = hodoscope
-        self.foil_geometric_factor = foil_geometric_factor
         self.target_to_foil_distance = target_to_foil_distance  # m
         self.burn_duration = burn_duration  # s
         self.central_ray_length = central_ray_length
@@ -91,8 +88,8 @@ class MPRSpectrometer:
         self.beam_efficiency: float = np.nan
         # columns: x0, p_x_relative, y0, p_y_relative, foil_time, energy_relative, incident_energy, weight
         self.input_beam: np.ndarray = np.zeros((0, 8))
-        # columns: x0, p_x_relative, y0, p_y_relative, detector_time, energy_relative
-        self.output_beam: np.ndarray = np.zeros((0, 6))
+        # columns: x0, p_x_relative, y0, p_y_relative, detector_time, energy_relative, weight
+        self.output_beam: np.ndarray = np.zeros((0, 7))
         
         print(f'MPR spectrometer initialization complete.\n')
     
@@ -386,8 +383,10 @@ class MPRSpectrometer:
         ### Apply transfer map to each recoil ray ###
         # Columns 0–4: COSY outputs [x, p_x, y, p_y, l] accumulated from the map.
         # Column  5  : energy_relative passed through unchanged from the input.
-        output_batch = np.zeros((batch_size, 6))
+        # Column  6  : weight passed through unchanged from the input.
+        output_batch = np.zeros((batch_size, 7))
         output_batch[:, 5] = input_batch[:, 5]
+        output_batch[:, 6] = input_batch[:, 7]
 
         # input_batch[:, 4] is the foil arrival time in seconds
         # But for simplicity, since the COSY map uses the l coordinate, we will assume that all particles arrive at the foil at the same time (t0) so that l_i=0.
@@ -450,7 +449,8 @@ class MPRSpectrometer:
             'y0': self.output_beam[:, 2],
             'p_y_relative': self.output_beam[:, 3],
             'detector_time': self.output_beam[:, 4],
-            'energy_relative': self.output_beam[:, 5]
+            'energy_relative': self.output_beam[:, 5],
+            'importance_weight': self.output_beam[:, 6],
         })
         df.to_csv(filepath, index=False)
         print(f'Output beam saved to {filepath}')
@@ -483,24 +483,45 @@ class MPRSpectrometer:
         
         return self.input_beam, self.output_beam
     
-    def bin_hodoscope_response(self) -> Tuple[np.ndarray, np.ndarray]:
+    def bin_hodoscope_response(
+        self,
+        particle_yield: float = 1.0,
+        add_noise: bool = False,
+        add_background: bool = False,
+        random_seed: int = 43,
+        time_gate_percentiles: Tuple[float, float] = (0, 100)
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Bin the output beam into hodoscope channels.  This does not include background.
+        
+        Parameters:
+            particle_yield: number of incident particles (any units)
+            add_noise: whether to add Poisson noise (in which case recoil_particle_yield will be interpreted
+                       as an absolute time-integrated number of particles)
+            add_background: whether to include background
+            random_seed: a random seed to use if adding noise
+            time_gate_percentiles: breakpoints, expressed as percentiles of the actual recoil particles
+        Returns (signal, unclipped_signal, channel_time_windows) per channel
+        signal: weighted by detector_sensitivity.
+                Units: MeV deposited (detector_used=True) or counts (detector_used=False).
+        total:  signal summed over all x-accepted particles (denominator for coverage).
+        channel_time_windows: shape (n_bins, 2) arrival-time percentile bounds [s]; NaN when use_time_gating is False.
         """
-        Bin recoil particle hits into hodoscope channels.
+        rng = np.random.default_rng(random_seed) if add_noise else None
+        
+        signal, unclipped_signal, channel_time_windows = self.hodoscope.bin_to_channels(
+            self.output_beam, self.reference_energy, self.conversion_foil.particle,
+            recoil_particle_yield=particle_yield * self.beam_efficiency,
+            add_noise=add_noise, rng=rng,
+            time_gate_percentiles=time_gate_percentiles)
+        
+        if add_background:
+            neutron_background, photon_background = self.hodoscope.compute_background(
+                particle_yield, add_noise, rng)
+            signal = signal + neutron_background + photon_background
+        
+        return signal, unclipped_signal, channel_time_windows
 
-        Returns:
-            Tuple of (channel_numbers, counts_per_channel)
-        """
-        channel_counts = np.zeros(self.hodoscope.total_channels)
-        importance_weights = self.input_beam[:, 7]
 
-        for i, x_position in enumerate(self.output_beam[:, 0]):
-            channel = self.hodoscope.get_channel_for_position(x_position)
-            if channel:
-                channel_counts[channel] += importance_weights[i]
-
-        channel_numbers = np.arange(self.hodoscope.total_channels)
-        return channel_numbers, channel_counts
-    
     def get_system_summary(self) -> dict:
         """
         Get summary of spectrometer system parameters.
@@ -520,7 +541,7 @@ class MPRSpectrometer:
             'hodoscope_channels': self.hodoscope.total_channels,
             'detector_width_cm': self.hodoscope.detector_width_cm,
             'num_input_recoil_particles': len(self.input_beam),
-            'num_output_recoil_particles': len(self.output_beam)
+            'num_output_recoil_particles': len(self.output_beam)  # NOTE: these should always be the same
         }
         if self.conversion_foil.aperture_type == 'circ':
             summary['aperture_radius_cm'] = self.conversion_foil.aperture_radius_cm
@@ -535,13 +556,14 @@ def ray_cylinder_intersection(input_rays: np.ndarray, shift: float, tilt: float,
     take some rays at a normal plane and propagate them straight forward or backward to where they intersect with a
     detector that is shifted along the central ray, rotated about the y-axis, and/or bent about the y-axis into an arc.
     Args:
-        input_rays: the rays in regular COSY coordinates.  it should have six columns which are, in order,
+        input_rays: the rays in regular COSY coordinates.  it should have seven columns which are, in order,
                     - x-position relative to the central ray in meters
                     - x-momentum as a fraction of the central ray momentum
                     - y-position relative to the central ray in meters
                     - y-momentum as a fraction of the central ray momentum
                     - some deranged negative time-of-flight metric in meters
                     - energy difference from the central ray as a fraction of the central ray energy
+                    - particle weight in any units
         shift: distance along the central ray from the input plane to the detector, in meters.
                positive shift means the rays have to keep going forward to hit the detector;
                negative shift means the rays have to backtrack to get back to the detector.
@@ -561,9 +583,10 @@ def ray_cylinder_intersection(input_rays: np.ndarray, shift: float, tilt: float,
         - y-momentum in the same units as before
         - some deranged negative time-of-flight metric, updated to account for any additional or removed time-of-flight
         - the same as before (propagation to a new detector location doesn't change the energy)
+        - the same as before (propagation to a new detector location doesn't change the weights)
     """
     # Unpack the input coordinates
-    x_0, px_relative, y_0, py_relative, tau_0, energy_relative = np.transpose(input_rays)
+    x_0, px_relative, y_0, py_relative, tau_0, energy_relative, weight = np.transpose(input_rays)
     z_0 = -shift
     
     # Convert to more useful coordinates
@@ -620,4 +643,4 @@ def ray_cylinder_intersection(input_rays: np.ndarray, shift: float, tilt: float,
     tau = -l / v_relative * gamma/(1 + gamma)
     
     # pack it up and return
-    return np.stack([x_D, px_D_relative, y, py_relative, tau, energy_relative], axis=1)
+    return np.stack([x_D, px_D_relative, y, py_relative, tau, energy_relative, weight], axis=1)
