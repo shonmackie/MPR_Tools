@@ -1902,20 +1902,12 @@ class SpectrometerPlotter:
         bw_overlay[:-1] = np.diff(E_overlay)
         bw_overlay[-1] = bw_overlay[-2]
 
-        foil_geometric_factor = self.spectrometer.foil_geometric_factor
         incident_particle = self.spectrometer.conversion_foil.incident_particle
 
-        if foil_geometric_factor is not None:
-            fit_norm = bw
-            def _norm_overlay(arr: np.ndarray) -> np.ndarray:
-                return arr / bw_overlay
-            ylabel = f'dN/dE [{incident_particle}s/MeV]'
-        else:
-            fit_norm = float((result.spectrum * bw).sum())
-            def _norm_overlay(arr: np.ndarray) -> np.ndarray:
-                integral = float((arr * bw_overlay).sum())
-                return arr / integral if integral > 0 else arr
-            ylabel = r'Probability density [MeV$^{-1}$]'
+        fit_norm = bw
+        def _norm_overlay(arr: np.ndarray) -> np.ndarray:
+            return arr / bw_overlay
+        ylabel = f'dN/dE [{incident_particle}s/MeV]'
 
         f = result.spectrum / fit_norm
         sigma_spectrum = result.uncertainties / fit_norm

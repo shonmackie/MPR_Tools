@@ -179,8 +179,8 @@ def test_response_matrix():
         14.0,
         10.0, 18.0,
         Hodoscope(
-            channels_left=50,
-            channels_right=50,
+            channels_left=30,
+            channels_right=30,
             detector_width=36,
             detector_height=10,
         ),
@@ -205,12 +205,15 @@ def test_response_matrix():
     # calculate the signal using Monte Carlo
     with ProcessPoolExecutor(max_workers=4) as executor:
         spectrometer.generate_monte_carlo_rays(
-            energies, spectrum, num_recoil_particles=80_000, executor=executor)
+            energies, spectrum,
+            continuous_energy_sampling=False,
+            num_recoil_particles=80_000,
+            executor=executor)
         spectrometer.apply_transfer_map(executor=executor)
     data_monte_carlo = spectrometer.bin_hodoscope_response()[0]
 
     plt.figure()
-    plt.scatter(arange(1/2, 101), data_matrix_mult, color="C0", label="Matrix multiplication")
+    plt.scatter(arange(1/2, 61), data_matrix_mult, color="C0", label="Matrix multiplication")
     plt.stairs(data_monte_carlo, color="C1", label="Monte Carlo")
     plt.legend()
     plt.xlabel("Channel")
@@ -222,8 +225,8 @@ def test_response_matrix():
         atol=0, rtol=0.1,
     )
     assert isclose(
-        (data_matrix_mult*arange(101)).sum()/data_matrix_mult.sum(),
-        (data_monte_carlo*arange(101)).sum()/data_monte_carlo.sum(),
+        (data_matrix_mult*arange(61)).sum()/data_matrix_mult.sum(),
+        (data_monte_carlo*arange(61)).sum()/data_monte_carlo.sum(),
         atol=1.0, rtol=0,
     )
     

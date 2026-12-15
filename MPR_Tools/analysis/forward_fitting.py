@@ -14,7 +14,6 @@ from scipy.optimize import differential_evolution, least_squares
 
 def ballabio_model(
     energy_grid: np.ndarray,
-    foil_geometric_factor: float = 1.0,
     n_t: float = 0.5,
     n_d: float = 0.5,
     n_h: float = 0.0,
@@ -32,14 +31,12 @@ def ballabio_model(
     ----------
     energy_grid : shape (n_energies,)
         Incident particle energies [MeV].
-    foil_geometric_factor : float
-        Defaults to 1.0.
     n_t, n_d, n_h : float
         Fuel number fractions. Default is 50/50 DT.
 
     Returns
     -------
-    model : callable ``params -> spectrum``
+    model : callable ``params -> spectrum [counts per energy point]``
         Fitting model passed to ``SpectrumFitter.fit()``.
     components_model : callable ``params -> dict[str, ndarray]``
         Keys: 'Primary', 'Downscatter', 'AKN'. 
@@ -79,15 +76,15 @@ def ballabio_model(
             + dE
         )
         sigma = 75.2749665 * np.sqrt(Tion) / 1000.0
-        return I * foil_geometric_factor * np.exp(-0.5 * ((energy_grid - Emean) / sigma) ** 2) / (np.sqrt(2 * np.pi) * sigma) * bw
+        return I * np.exp(-0.5 * ((energy_grid - Emean) / sigma) ** 2) / (np.sqrt(2 * np.pi) * sigma)
 
     def _downscatter(I: float, rhoR: float) -> np.ndarray:
-        return I * foil_geometric_factor * rhoR * fs * bw
+        return I * rhoR * fs
 
     def _akn(I: float, Y_akn_rel: float, lam: float, mask: np.ndarray) -> np.ndarray:
         return np.where(
             mask,
-            (I * foil_geometric_factor * Y_akn_rel / lam) * np.exp(-(energy_grid - _EC_AKN) / lam) * bw,
+            (I * Y_akn_rel / lam) * np.exp(-(energy_grid - _EC_AKN) / lam),
             0.0,
         )
 
@@ -110,7 +107,6 @@ def nonstop_model(
     excel_path: Union[str, Path],
     energy_grid: np.ndarray,
     param_columns: Optional[List[str]] = None,
-    foil_geometric_factor: float = 1.0,
 ) -> Tuple[
     Callable[[np.ndarray], np.ndarray],
     Callable[[np.ndarray], Dict[str, np.ndarray]],
@@ -139,8 +135,6 @@ def nonstop_model(
     param_columns : list[str], optional
         Summary-sheet columns to use as physical parameters. Defaults to
         ``['T_ion_keV', 'DT_rhoR_gcm2', 'Liner_rhoR_gcm2', 'BR_Tcm']``.
-    foil_geometric_factor : float
-        Multiplied with I for absolute scaling.
 
     Returns
     -------
@@ -207,13 +201,13 @@ def nonstop_model(
     def model(params: np.ndarray) -> np.ndarray:
         I = params[0]
         comps = _eval_components(params[1:])
-        return I * foil_geometric_factor * np.sum(list(comps.values()), axis=0)
+        return I * np.sum(list(comps.values()), axis=0)
     model.model_name = 'NONSTOP'  # type: ignore[attr-defined]
 
     def components_model(params: np.ndarray) -> Dict[str, np.ndarray]:
         I = params[0]
         comps = _eval_components(params[1:])
-        return {k: I * foil_geometric_factor * v for k, v in comps.items()}
+        return {k: I * v for k, v in comps.items()}
 
     param_names = ['I'] + [col.replace('_', ' ') for col in param_columns]
     param_bounds = (
@@ -287,7 +281,7 @@ class SpectrumFitter:
         self,
         energy_grid: np.ndarray,
         response_matrix: np.ndarray,
-        background: np.ndarray,
+        background: Optional[np.ndarray] = None,
         sensitivities: Optional[np.ndarray] = None,
     ):
         """fits a parametric spectral model to measured hodoscope counts.
@@ -314,16 +308,16 @@ class SpectrumFitter:
         Parameters
         ----------
         energy_grid : Incident energy axis [MeV] paired with response_matrix.
-        response_matrix : Pre-built instrument response matrix.
+        response_matrix : Pre-built instrument response matrix.  Each row is an incident energy and each column is a hodoscope channel.
         background : Expected signal due to ambient neutrons and photons.
         sensitivities : The amount of signal expected per count in each signal bin (assumed 1 if not specified).
         """
         self.energy_grid = energy_grid
         self.response_matrix = response_matrix
         if background is not None:
-            self.background = np.zeros(self.response_matrix.shape[1])
-        else:
             self.background = background
+        else:
+            self.background = np.zeros(self.response_matrix.shape[1])
         if sensitivities is not None:
             self.sensitivities = sensitivities
         else:
@@ -376,9 +370,6 @@ class SpectrumFitter:
         Spectrum uncertainties are propagated from parameter covariance via
         finite-difference derivatives of the model.
         
-        After fitting, call ``model(result.params)`` (returned by the model
-        factory) to decompose the fitted spectrum into its constituent parts for plotting.
-        
         Parameters
         ----------
         model : callable ``params -> spectrum``
@@ -400,7 +391,11 @@ class SpectrumFitter:
             Call ``components_model(result.params)`` on the factory's second return
             value to decompose the fitted spectrum for plotting.
         """
-        measured_signal = signal - self.background
+        if len(initial_params) > np.shape(self.response_matrix)[1]:
+            raise ValueError(
+                f"This problem is ill-posed ({len(initial_params)} parameters but only "
+                f"{np.shape(self.response_matrix)[1]} measurements), and I don't have enough "
+                f"information to do meaningful regularization, so I will not attempt it.")
 
         if param_names is None:
             param_names = [f'p{i}' for i in range(len(initial_params))]
@@ -411,9 +406,14 @@ class SpectrumFitter:
         if not np.any(useful):
             raise ValueError("The response matrix seems to be zero everywhere that matters so I don't think we can fit")
         
+        signal = signal[useful]
+        response_matrix = self.response_matrix[:, useful]
+        background = self.background[useful]
+        sensitivities = self.sensitivities[useful]
+        
         def _residuals(params: np.ndarray) -> np.ndarray:
-            predicted = self.response_matrix.T @ model(params) + self.background
-            predicted_std = np.sqrt(predicted / self.sensitivities)
+            predicted = response_matrix.T @ model(params) + background
+            predicted_std = np.sqrt(predicted / sensitivities)
             return (predicted - signal) / predicted_std
 
         if use_global_optimizer and bounds != (-np.inf, np.inf):
@@ -447,9 +447,11 @@ class SpectrumFitter:
         chi_sq_reduced = chi_sq_total / n_dof
 
         # Find the parameter uncertainties from the Jacobian at the solution
-        J = opt.jac  # (n_ch, n_params)
+        J = opt.jac
+        param_scale = 1/np.sqrt(np.mean(J**2, axis=0))  # operate in normalized parameter space to avoid roundoff
+        J = J * param_scale[np.newaxis, :]  # (n_ch, n_params)
         # Scale the covariance by the reduced chi-square
-        cov = np.linalg.pinv(J.T @ J) * chi_sq_reduced
+        cov = np.linalg.pinv(J.T @ J) * chi_sq_reduced * param_scale[:, np.newaxis] * param_scale[np.newaxis, :]
         param_uncertainties = np.sqrt(np.maximum(np.diag(cov), 0.0))
 
         # Find the spectrum uncertainties
@@ -486,8 +488,8 @@ class SpectrumFitter:
             model_name=getattr(model, 'model_name', ''),
             bin_widths=bw,
             raw_counts=signal,
-            response_matrix=self.response_matrix,
-            background=self.background,
+            response_matrix=response_matrix,
+            background=background,
         )
         result.summary(true_params=true_params)
         return result

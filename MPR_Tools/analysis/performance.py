@@ -337,7 +337,9 @@ class PerformanceAnalyzer:
 
         Returns a dict mapping foil material name to R of shape (n_energies, n_channels).
         R[i, k] is the expected signal in hodoscope channel k per source particle at energy
-        energy_grid[i]. foil_geometric_factor is already baked in.
+        energy_grid[i].  so when you multiply this by a spectrum, you're assuming that the incident spectrum is a
+        combination of many Dirac energy distributions, and each element of the matrix is dimensionless.
+        foil.geometric_factor is already baked in.
 
         Units of R[i, k]:
             detector_used=True  -> MeV deposited per source particle

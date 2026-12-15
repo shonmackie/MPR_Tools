@@ -97,11 +97,11 @@ class DualFoilSpectrometer:
             aperture_width=aperture_width,
             aperture_height=aperture_height,
             aperture_type=aperture_type,
+            foil_geometric_factor=foil_geometric_factor / 2 if foil_geometric_factor is not None else None,  # Divide by 2 since each foil covers half the area
             **shared_foil_kwargs
         )
         shared_spec_kwargs = dict(
             run_directory=run_directory,
-            foil_geometric_factor=foil_geometric_factor / 2 if foil_geometric_factor is not None else None,  # Divide by 2 since each foil covers half the area
             target_to_foil_distance=target_to_foil_distance,
             burn_duration=burn_duration,
             central_ray_length=central_ray_length,
