@@ -33,7 +33,7 @@ class DualFoilSpectrometer:
         cd2_max_energy: float,
         hodoscope_ch2: Hodoscope,
         hodoscope_cd2: Hodoscope,
-        foil_geometric_factor: Optional[float] = None,
+        foil_geometric_factor: float = 1.0,
         target_to_foil_distance: Optional[float] = None,
         burn_duration: Optional[float] = None,
         central_ray_length: Optional[float] = None,
@@ -97,7 +97,7 @@ class DualFoilSpectrometer:
             aperture_width=aperture_width,
             aperture_height=aperture_height,
             aperture_type=aperture_type,
-            foil_geometric_factor=foil_geometric_factor / 2 if foil_geometric_factor is not None else None,  # Divide by 2 since each foil covers half the area
+            geometric_factor=foil_geometric_factor / 2.,  # Divide by 2 since each foil covers half the area
             **shared_foil_kwargs
         )
         shared_spec_kwargs = dict(

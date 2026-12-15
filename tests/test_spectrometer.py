@@ -4,7 +4,7 @@ from matplotlib import pyplot as plt
 from numpy import array, interp, histogram, average, isclose, linspace, exp, where, arange, diff, stack, full
 from scipy import integrate
 
-from MPR_Tools import MPRSpectrometer, ConversionFoil, Hodoscope, SpectrometerPlotter, PerformanceAnalyzer
+from MPR_Tools import MPRSpectrometer, DualFoilSpectrometer, ConversionFoil, Hodoscope, SpectrometerPlotter, PerformanceAnalyzer
 
 
 def test_energy_sampling():
@@ -30,7 +30,6 @@ def test_energy_sampling():
         ),
         run_directory="tests/output"
     )
-    analyzer = PerformanceAnalyzer(spectrometer)
     
     # use a trapezoidal incident energy distribution
     spectrum_energies = array([10., 11., 13., 18.])
@@ -53,6 +52,7 @@ def test_energy_sampling():
     hodoscope_normalization = (hodoscope_response*diff(energy_bins)).sum()
     
     # calculate the foil efficiency curve
+    analyzer = PerformanceAnalyzer(spectrometer)
     with ProcessPoolExecutor(max_workers=4) as executor:
         performance_curve = analyzer.generate_performance_curve(
             num_energies=25,
@@ -265,3 +265,60 @@ def test_plotter():
     plotter.plot_monoenergetic_analysis(14)
     plotter.plot_data(14)
     plotter.plot_characteristic_rays(radial_points=1, angular_points=8, aperture_radial_points=1, aperture_angular_points=8)
+
+
+def test_dual_foil_spectrometer():
+    # instantiate a dual-foil spectrometer
+    spectrometer = DualFoilSpectrometer(
+        foil_radius=0.5,
+        thickness_ch2=50,
+        thickness_cd2=50,
+        aperture_distance=30,
+        aperture_width=2.0,
+        aperture_height=0.5,
+        aperture_type="rect",
+        proton_transfer_map_path="tests/map_second_order.txt",
+        deuteron_transfer_map_path="tests/map_second_order.txt",
+        proton_reference_energy=14.7,
+        ch2_min_energy=9.8, ch2_max_energy=19.6,
+        deuteron_reference_energy=7.4,
+        cd2_min_energy=4.9, cd2_max_energy=9.9,
+        hodoscope_ch2=Hodoscope(
+            channels_left=30,
+            channels_right=30,
+            detector_width=36,
+            detector_height=10,
+        ),
+        hodoscope_cd2=Hodoscope(
+            channels_left=30,
+            channels_right=30,
+            detector_width=36,
+            detector_height=10,
+        ),
+        run_directory="tests/output",
+    )
+    
+    # use a trapezoidal incident energy distribution
+    spectrum_energies = linspace(6.0, 19.0, 231)
+    spectrum_values = ((spectrum_energies - 6.0)*(19.0 - spectrum_energies))**2
+    with ProcessPoolExecutor(max_workers=4) as executor:
+        spectrometer.generate_monte_carlo_rays(
+            incident_energies=spectrum_energies,
+            probability_distribution=spectrum_values,
+            num_recoil_particles=10_000,
+            continuous_energy_sampling=True,
+            executor=executor,
+        )
+        spectrometer.apply_transfer_map(
+            executor=executor,
+        )
+    data = spectrometer.bin_hodoscope_response()
+    
+    plt.figure()
+    plt.stairs(data["CH2"][0], label="Protons")
+    plt.stairs(data["CD2"][0], label="Deuterons")
+    plt.legend()
+    plt.xlabel("Channel #")
+    plt.tight_layout()
+    plt.savefig("tests/output/figures/test_dual_foil.png")
+    plt.close()
