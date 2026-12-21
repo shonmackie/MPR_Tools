@@ -1341,6 +1341,141 @@ class SpectrometerPlotter:
             plt.close(fig)
             print(f'Detector response heatmap saved to {response_filename}')
         
+    def _pulse_response(self) -> dict:
+        """The pulse-mode response stored by MPRSpectrometer.compute_pulse_response."""
+        response = getattr(self.spectrometer, 'pulse_response', None)
+        if response is None:
+            raise ValueError('No pulse-mode response available. Run spectrometer.compute_pulse_response() first.')
+        return response
+
+    def plot_pulse_height_spectra(
+        self,
+        channels: Optional[Union[int, list]] = None,
+        thresholds: Optional[Union[float, np.ndarray]] = None,
+        filename: Optional[str] = None,
+        log_scale: bool = True,
+    ) -> None:
+        """
+        Plot the light-output (pulse-height) spectrum of the signal in hodoscope channels (pulse mode).
+
+        Uses the response from spectrometer.compute_pulse_response(), which sets the yield normalization and
+        the binning.  Each plot shows all hits in the channel, the cross-talk part (hits from protons that
+        entered a neighbouring channel), and the threshold with the fraction of events above it.
+
+        Args:
+            channels: one channel index (0-based) or a list of them.  If one channel is given, its plot is saved
+                      to `filename` (default {figure_directory}/pulse_height_spectrum_ch{NN}.png).  If None (the
+                      default) or a list, one plot per channel is saved in {figure_directory}/pulse_height_spectra/
+                      (channels without signal are skipped).
+            thresholds: light-output threshold [MeVee], one value or one per channel.  Defaults to the
+                        thresholds given to compute_pulse_response, if any.
+            filename: output file for a single channel.
+            log_scale: logarithmic y axis.
+        """
+        response = self._pulse_response()
+        hod = self.spectrometer.hodoscope
+        n_ch = hod.total_channels
+        edges, spectra = response['bin_edges'], response['spectra']
+        spectra_err, secondary = response['spectra_err'], response['spectra_secondary']
+        if thresholds is None:
+            thresholds = response['thresholds']
+        if thresholds is not None:
+            thresholds = np.broadcast_to(np.asarray(thresholds, dtype=float), (n_ch,))
+            counts, _ = hod.counts_above_threshold(response['hits'], response['rays'], thresholds,
+                                                   response['recoil_particle_yield'])
+        totals = spectra.sum(axis=1)
+
+        single = np.isscalar(channels) or isinstance(channels, (int, np.integer))
+        if channels is None:
+            channels = range(n_ch)
+        channels = [int(channels)] if single else [int(c) for c in channels]
+        for c in channels:
+            if not 0 <= c < n_ch:
+                raise ValueError(f'Channel {c} does not exist; channels are 0 to {n_ch - 1}.')
+        if single:
+            paths = {channels[0]: filename or
+                     f'{self.spectrometer.figure_directory}/pulse_height_spectrum_ch{channels[0]:02d}.png'}
+        else:
+            directory = f'{self.spectrometer.figure_directory}/pulse_height_spectra'
+            os.makedirs(directory, exist_ok=True)
+            paths = {c: f'{directory}/channel_{c:02d}.png' for c in channels if totals[c] > 0}
+        if not paths:
+            print('No channel with signal to plot.')
+            return
+
+        bin_width = np.diff(edges)
+        x_lo, x_hi = hod.channel_edges[:-1] * 100, hod.channel_edges[1:] * 100
+        for c, path in paths.items():
+            fig, ax = plt.subplots(figsize=(10, 5))
+            ax.stairs(spectra[c] / bin_width, edges, color=self.primary_color, linewidth=2, label='all hits')
+            ax.fill_between(edges[:-1], (spectra[c] - spectra_err[c]) / bin_width,
+                            (spectra[c] + spectra_err[c]) / bin_width, step='post',
+                            color=self.primary_color, alpha=0.25, linewidth=0)
+            if secondary[c].sum() > 0:
+                ax.stairs(secondary[c] / bin_width, edges, color='tab:blue', linewidth=1.5, linestyle='--',
+                          label='cross-talk hits')
+            if thresholds is not None:
+                fraction = counts[c] / totals[c] if totals[c] > 0 else np.nan
+                ax.axvline(thresholds[c], color='k', linestyle=':', linewidth=2,
+                           label=f'threshold {thresholds[c]:.3g} MeVee ({100 * fraction:.2f}% above)')
+            if log_scale:
+                ax.set_yscale('log')
+            ax.set_xlim(edges[0], edges[-1])
+            ax.set_xlabel('Light output [MeVee]')
+            ax.set_ylabel('Events per MeVee')
+            ax.set_title(f'Channel {c}  ({x_lo[c]:.2f} to {x_hi[c]:.2f} cm)', fontsize=14)
+            ax.grid(True, alpha=0.3)
+            ax.legend(fontsize=11, loc='upper left')
+            fig.tight_layout()
+            fig.savefig(path, dpi=150, bbox_inches='tight')
+            plt.close(fig)
+        if single:
+            print(f'Pulse height spectrum saved to {paths[channels[0]]}')
+        else:
+            print(f'{len(paths)} pulse height spectra saved to {self.spectrometer.figure_directory}/pulse_height_spectra/')
+
+    def plot_loss_fractions(self, filename: Optional[str] = None) -> None:
+        """
+        Plot the per-channel loss fractions f_VL, f_CT and f_Al (pulse mode), in %.
+
+        Definitions: Hodoscope.compute_loss_fractions (Dalla Rosa et al., Rev. Sci. Instrum. 97, 113511 (2026),
+        Eqs. 1-2, plus the wrap loss f_Al).  The f_CT panel also shows, hatched, the protons that leave through
+        the outer end of the array (they would be cross-talk if a neighbouring channel were there).
+
+        Args:
+            filename: output file (default {figure_directory}/loss_fractions.png).
+        """
+        if filename is None:
+            filename = f'{self.spectrometer.figure_directory}/loss_fractions.png'
+        F = self._pulse_response()['fractions']
+        channels = np.arange(len(F['f_CT']))
+        panels = [
+            ('f_VL', 'f_VL_err', 'Vertical loss $f_{VL}$ [%]', True),
+            ('f_CT', 'f_CT_err', 'Cross-talk $f_{CT}$ [%]', False),
+            ('f_Al', 'f_Al_err', 'Wrap loss $f_{Al}$ [%]', False),
+        ]
+        fig, axes = plt.subplots(3, 1, figsize=(11, 10), sharex=True)
+        for ax, (key, err_key, label, log) in zip(axes, panels):
+            value, err = 100 * F[key], 100 * F[err_key]
+            shown = np.isfinite(value) & ((value > 0) if log else True)
+            ax.bar(channels[shown], value[shown], width=0.8, color=self.primary_color, yerr=err[shown],
+                   ecolor='k', capsize=2, error_kw={'linewidth': 0.8})
+            if key == 'f_CT':
+                end = np.isfinite(F['f_end']) & (F['f_end'] > 0)
+                if end.any():
+                    ax.bar(channels[end], 100 * F['f_end'][end], bottom=np.nan_to_num(value[end]), width=0.8,
+                           color='none', edgecolor='0.3', hatch='///', label='leaves end of array')
+                    ax.legend(fontsize=11)
+            if log and shown.any():
+                ax.set_yscale('log')
+            ax.set_ylabel(label, fontsize=13)
+            ax.grid(True, alpha=0.3)
+        axes[-1].set_xlabel('Channel')
+        fig.tight_layout()
+        fig.savefig(filename, dpi=150, bbox_inches='tight')
+        plt.close(fig)
+        print(f'Loss fraction plot saved to {filename}')
+
     def plot_monoenergetic_analysis(
         self,  
         incident_energy: float,

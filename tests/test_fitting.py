@@ -70,6 +70,7 @@ def test_realistic_problem():
         14.0,
         12.0, 16.0,
         Hodoscope(
+            detector_mode='current',
             channels_left=30,
             channels_right=30,
             detector_width=18,

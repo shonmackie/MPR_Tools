@@ -90,7 +90,9 @@ class MPRSpectrometer:
         self.input_beam: np.ndarray = np.zeros((0, 8))
         # columns: x0, p_x_relative, y0, p_y_relative, detector_time, energy_relative, weight
         self.output_beam: np.ndarray = np.zeros((0, 7))
-        
+        # Pulse-mode hodoscope response, set by compute_pulse_response
+        self.pulse_response: Optional[dict] = None
+
         print(f'MPR spectrometer initialization complete.\n')
     
     def generate_characteristic_rays(
@@ -521,6 +523,62 @@ class MPRSpectrometer:
         
         return signal, unclipped_signal, channel_time_windows
 
+    def compute_pulse_response(
+        self,
+        particle_yield: float = 1.0,
+        thresholds: Optional[np.ndarray] = None,
+        bin_width: float = 0.1,
+        bin_edges: Optional[np.ndarray] = None,
+        max_steps: int = 60,
+    ) -> dict:
+        """Pulse-mode hodoscope response of the output beam: energy deposition, light output spectra,
+        counts above threshold and loss fractions.
+
+        Runs Hodoscope.compute_energy_deposition on self.output_beam (with this spectrometer's reference energy
+        and recoil particle mass), then Hodoscope.light_output_spectra, counts_above_threshold (if thresholds
+        are given) and compute_loss_fractions.  The yield is normalized as in bin_hodoscope_response: the
+        output beam represents particle_yield * beam_efficiency recoil particles.  The result is also stored
+        in self.pulse_response for the plotting functions.
+
+        Args:
+            particle_yield: number (or rate) of incident particles; spectra and counts are in the same units
+                            (e.g. pass a neutron rate in n/s to get events/s).
+            thresholds: light-output threshold [MeVee], one value or one per channel.  If None, no counts.
+            bin_width, bin_edges: light-output binning [MeVee], see Hodoscope.light_output_spectra.
+            max_steps: see Hodoscope.compute_energy_deposition.
+
+        Returns a dict with:
+            'hits', 'rays': from compute_energy_deposition;
+            'recoil_particle_yield': particle_yield * beam_efficiency;
+            'bin_edges', 'spectra', 'spectra_err', 'spectra_secondary': light-output spectra (all hits, and the
+                                                                       cross-talk part);
+            'thresholds', 'counts', 'counts_err': events at or above threshold per channel (None if no thresholds);
+            'fractions': from compute_loss_fractions (f_VL, f_CT, f_Al, ...).
+        """
+        if self.hodoscope.detector_mode != 'pulse':
+            raise ValueError("compute_pulse_response needs a pulse-mode hodoscope (detector_mode='pulse').")
+        if len(self.output_beam) == 0:
+            raise ValueError('No output beam data available. Run apply_transfer_map() first.')
+        hod = self.hodoscope
+        hits, rays = hod.compute_energy_deposition(
+            self.output_beam, self.reference_energy, self.conversion_foil.particle_mass, max_steps=max_steps)
+        recoil_particle_yield = particle_yield * self.beam_efficiency
+        bin_edges, spectra, spectra_err = hod.light_output_spectra(
+            hits, rays, recoil_particle_yield, bin_width=bin_width, bin_edges=bin_edges)
+        _, spectra_secondary, _ = hod.light_output_spectra(
+            hits, rays, recoil_particle_yield, bin_edges=bin_edges, hit_type='secondary')
+        counts = counts_err = None
+        if thresholds is not None:
+            thresholds = np.broadcast_to(np.asarray(thresholds, dtype=float), (hod.total_channels,)).copy()
+            counts, counts_err = hod.counts_above_threshold(hits, rays, thresholds, recoil_particle_yield)
+        self.pulse_response = {
+            'hits': hits, 'rays': rays, 'recoil_particle_yield': recoil_particle_yield,
+            'bin_edges': bin_edges, 'spectra': spectra, 'spectra_err': spectra_err,
+            'spectra_secondary': spectra_secondary,
+            'thresholds': thresholds, 'counts': counts, 'counts_err': counts_err,
+            'fractions': hod.compute_loss_fractions(hits, rays),
+        }
+        return self.pulse_response
 
     def get_system_summary(self) -> dict:
         """

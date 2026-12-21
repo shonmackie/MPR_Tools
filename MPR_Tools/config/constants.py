@@ -171,3 +171,32 @@ FOIL_MATERIALS = {
         ]
     },
 }
+
+# Pulse-mode hodoscope materials.  ion_stopping_power is a SRIM proton table in data/
+# (same format as CH2srimdata.txt: E[MeV], electronic and nuclear -dE/dx [MeV/mm]).
+SCINTILLATOR_MATERIALS = {
+    'EJ276D': {
+        'density': 1.099,  # g/cm^3
+        'ion_stopping_power': 'EJ276Dsrimdata.txt',
+        # Proton light output L(E) = a*E - b*(1 - exp(-c*E)) [MeVee], see core/light_output.py.
+        # K.D. Ngo et al., "Fast neutron response characterization of an EJ-276 plastic scintillator for use
+        # as a neutron monitor", Nucl. Instrum. Methods Phys. Res. A 1051 (2023) 168216,
+        # https://doi.org/10.1016/j.nima.2023.168216.  Measured for EJ-276; used here for EJ-276D.
+        'proton_light_output': {
+            'params': (0.73, 3.5, 0.20),  # (a, b, c), Ngo 2023 Eq. (4) / Table A.2
+            'covariance': (               # of (a, b, c), Ngo 2023 Table A.2
+                (3.57128e-4, 6.43e-3, -3.0075e-4),
+                (6.43e-3, 1.1926e-1, -5.67e-3),
+                (-3.0075e-4, -5.67e-3, 2.71886e-4),
+            ),
+            'valid_range': (1.0, 20.0),   # MeV; fit to 1.6-19 MeV, the authors warn against use below ~1 MeV
+            'reference': 'Ngo et al., NIM A 1051 (2023) 168216',
+        },
+    },
+}
+WRAP_MATERIALS = {
+    'Al': {
+        'density': 2.702,  # g/cm^3
+        'ion_stopping_power': 'Alsrimdata.txt',
+    },
+}
