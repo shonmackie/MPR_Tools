@@ -158,7 +158,7 @@ def apply_transfer_map(input_beam: ndarray, transfer_map_path: str, tilt_angle=0
         reference_energy=0.5218,  # this proton travels at exactly 10^7 m/s (gamma = 1.0006)
         min_energy=0.4, max_energy=0.6,
         transfer_map_path=transfer_map_path,
-        hodoscope=Hodoscope(array([[-50, 1], [50, 1]]), tilt_angle=tilt_angle),
+        hodoscope=Hodoscope(array([[-50, 1], [50, 1]]), tilt_angle=tilt_angle, detector_mode='current'),
     )
     spectrometer.input_beam = input_beam
     spectrometer.apply_transfer_map(executor=None, max_workers=1, save_beam=False)

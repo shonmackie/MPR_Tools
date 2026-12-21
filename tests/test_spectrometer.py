@@ -23,6 +23,7 @@ def test_energy_sampling():
         10.0,
         10.0, 18.0,
         Hodoscope(
+            detector_mode='current',
             channels=stack([
                 linspace(0.0, 8.0, 41),  # 2 mm (200 keV) channels
                 full(41, 1000.0),
@@ -103,6 +104,7 @@ def test_importance_sampling():
         16.2,
         9.5, 17.5,
         Hodoscope(
+            detector_mode='current',
             channels_left=-10,
             channels_right=10,
             detector_width=200,
@@ -179,6 +181,7 @@ def test_response_matrix():
         14.0,
         10.0, 18.0,
         Hodoscope(
+            detector_mode='current',
             channels_left=30,
             channels_right=30,
             detector_width=36,
@@ -247,6 +250,7 @@ def test_plotter():
         14.0,
         9.4, 15.6,
         Hodoscope(
+            detector_mode='current',
             channels_left=70,
             channels_right=30,
             detector_width=100,
@@ -284,12 +288,14 @@ def test_dual_foil_spectrometer():
         deuteron_reference_energy=7.4,
         cd2_min_energy=4.9, cd2_max_energy=9.9,
         hodoscope_ch2=Hodoscope(
+            detector_mode='current',
             channels_left=30,
             channels_right=30,
             detector_width=36,
             detector_height=10,
         ),
         hodoscope_cd2=Hodoscope(
+            detector_mode='current',
             channels_left=30,
             channels_right=30,
             detector_width=36,
