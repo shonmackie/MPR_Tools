@@ -58,7 +58,7 @@ class Hodoscope:
                              If this is passed, then `channels` should not be passed.
             detector_material: The material of the detector. Only used for detector sensitivity calculation.
             use_time_gating: When True, background CSV files are expected to contain a 'time' column,
-                             and get_background() will get the energy deposited as a function of time.
+                             and load_background() will get the energy deposited as a function of time.
                              When False (default), all background calculations integrate over the full time axis.
             channel_y_centers: Vertical y-center of all channels in cm (default 0), or a per-channel array.
                               The y-acceptance of channel i is [channel_y_centers[i] - height/2, channel_y_centers[i] + height/2].
@@ -66,7 +66,7 @@ class Hodoscope:
                         high-energy side is angled away from the magnets.
             arc_radius: Radius of the arc formed by the detectors in cm, or inf if the hodoscope is flat.
             neutron_background_file: Path to neutron background CSV (energy/time-resolved). Used by
-                                     get_channel_response() and plot_position_histogram() without
+                                     compute_background() and plot_position_histogram() without
                                      needing to pass the path at each call site.
             photon_background_file: Same format as neutron_background_file, for photon backgrounds.
         """
@@ -247,7 +247,7 @@ class Hodoscope:
                          - x-momentum as a fraction of the central ray momentum
                          - y-position relative to the central ray in meters
                          - y-momentum as a fraction of the central ray momentum
-                         - some deranged negative time-of-flight metric in meters
+                         - arrival time at the detector in seconds (apply_transfer_map converts COSY's l to this)
                          - energy difference from the central ray as a fraction of the central ray energy
                          - particle weight in any units
             reference_energy: the energy of the central ray in MeV (needed for interpreting output_beam)
@@ -280,7 +280,7 @@ class Hodoscope:
         n_bins = len(bin_edges_cm) - 1
         bin_indices = np.digitize(x_positions, bin_edges_cm) - 1
         
-        arrival_times = output_beam[:, 4]  # TODO: no, this is not in seconds
+        arrival_times = output_beam[:, 4]  # detector arrival time [s], set by MPRSpectrometer.apply_transfer_map
         signal_per_bin = np.zeros(n_bins)
         count_per_bin = np.zeros(n_bins)
         unclipped_signal_per_bin = np.zeros(n_bins)
@@ -318,24 +318,35 @@ class Hodoscope:
         particle: Literal['proton', 'deuteron', 'neutron', 'gamma'],
         dx: float = 0.5,
         dy: float = 0.5,
+        recoil_particle_yield: float = 1.0,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Compute the 2-D focal-plane density map.
 
+        Parameters:
+            output_beam: the nx7 output beam (same columns as bin_to_channels; weight in column 6)
+            reference_energy: the energy of the central ray in MeV
+            particle: the name of the type of recoil particle
+            dx, dy: cell size in cm
+            recoil_particle_yield: the actual number of recoil particles represented by output_beam,
+                                   normalized the same way as in bin_to_channels.  Pass
+                                   particle_yield * spectrometer.beam_efficiency to get the fluence
+                                   for a given incident particle yield.
+
         Returns (density_map, response_map_2d, density_x, density_y) — all shape (ny, nx).
-        Normalized per source particle (foil_geometric_factor already applied). No yield scaling.
-        density_map is weighted by foil_efficiency; response_map_2d also by detector_sensitivity.
+        density_map is in particles/cm^2; response_map_2d is weighted by detector_sensitivity
+        (zero when detector_used is False).  Summing density_map * dx * dy over the map gives
+        recoil_particle_yield.
         """
         x_positions = output_beam[:, 0] * 100  # m → cm
         y_positions = output_beam[:, 2] * 100  # m → cm
         output_energies_MeV = reference_energy * (1 + output_beam[:, 5])
-        total_particles = len(x_positions)
-        
+
         sensitivities = self.get_detector_response(
             energies=output_energies_MeV,
             particle=particle,
         )
-        importance_weights = output_beam[:, 7]
-        
+        particle_weights = output_beam[:, 6] * recoil_particle_yield / np.sum(output_beam[:, 6])  # in units of particle
+
         x_min, x_max = float(np.min(x_positions)), float(np.max(x_positions))
         y_min, y_max = float(np.min(y_positions)), float(np.max(y_positions))
         x_coords = np.linspace(x_min, x_max, int((x_max - x_min) / dx) + 1)
@@ -344,18 +355,55 @@ class Hodoscope:
         density_map = np.zeros_like(X_mesh)
         response_map_2d = np.zeros_like(X_mesh)
         cell_area_cm2 = dx * dy
-        
-        for i in range(total_particles):
-            xi = min(max(int((x_positions[i] - x_min) / dx), 0), density_map.shape[1] - 1)
-            yi = min(max(int((y_positions[i] - y_min) / dy), 0), density_map.shape[0] - 1)
-            density_map[yi, xi] += importance_weights[i]
-            if self.detector_used:
-                response_map_2d[yi, xi] += sensitivities[i] * importance_weights[i]
-        
-        density_map /= (cell_area_cm2 * total_particles)
-        response_map_2d /= (cell_area_cm2 * total_particles)
-        
+
+        xi = np.clip(((x_positions - x_min) / dx).astype(int), 0, density_map.shape[1] - 1)
+        yi = np.clip(((y_positions - y_min) / dy).astype(int), 0, density_map.shape[0] - 1)
+        np.add.at(density_map, (yi, xi), particle_weights)
+        if self.detector_used:
+            np.add.at(response_map_2d, (yi, xi), sensitivities * particle_weights)
+
+        density_map /= cell_area_cm2
+        response_map_2d /= cell_area_cm2
+
         return density_map, response_map_2d, X_mesh, Y_mesh
+
+    def signal_relative_variance(
+        self,
+        output_beam: np.ndarray,
+        reference_energy: float,
+        particle: Literal['proton', 'deuteron', 'neutron', 'gamma'],
+    ) -> np.ndarray:
+        """Monte Carlo relative variance of the per-channel signal from bin_to_channels.
+
+        For channel b, var(S_b)/S_b^2 = sum_i (w_i s_i)^2 / (sum_i w_i s_i)^2 over the rays
+        accepted in b, where w_i is the ray weight and s_i the detector sensitivity.  This does not
+        depend on the yield normalization, so it is valid whether the signal is in counts, MeV,
+        or per source particle.  NaN where the channel has no signal.
+        """
+        x_positions = output_beam[:, 0] * 100  # m → cm
+        y_positions = output_beam[:, 2] * 100  # m → cm
+        output_energies_MeV = reference_energy * (1 + output_beam[:, 5])
+        sensitivities = self.get_detector_response(
+            energies=output_energies_MeV,
+            particle=particle,
+        )
+        signal_weights = output_beam[:, 6] * sensitivities
+
+        bin_edges_cm = self.channel_edges * 100
+        bin_heights_cm = self.channel_heights * 100
+        channel_y_centers_cm = self.channel_y_centers * 100
+        n_bins = len(bin_edges_cm) - 1
+        bin_indices = np.digitize(x_positions, bin_edges_cm) - 1
+
+        relative_variance = np.full(n_bins, np.nan)
+        for b in range(n_bins):
+            accepted = (bin_indices == b) & (
+                np.abs(y_positions - channel_y_centers_cm[b]) <= bin_heights_cm[b] / 2
+            )
+            total = np.sum(signal_weights[accepted])
+            if total > 0:
+                relative_variance[b] = np.sum(signal_weights[accepted] ** 2) / total ** 2
+        return relative_variance
     
     def compute_background(
         self,
@@ -363,10 +411,11 @@ class Hodoscope:
         add_noise: bool,
         rng: Optional[np.random.Generator] = None,
         channel_time_windows: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+        return_std: bool = False,
+    ) -> Tuple[np.ndarray, ...]:
         """Integrate time-resolved background into per-channel counts.
 
-        Reads background time series from hodoscope.get_background() and
+        Reads background time series from hodoscope.load_background() and
         integrates over each channel's time window (or the full window when
         time-gating is disabled).  Uses fractional bin overlap so windows
         narrower than a time bin are handled correctly at the edges.
@@ -376,9 +425,12 @@ class Hodoscope:
             add_noise: whether to add Poisson noise (in which case recoil_particle_yield will be interpreted
                        as an absolute time-integrated number of particles)
             rng: a random number generator to use for noise
-            channel_time_windows: an nx2 array containing the bounds of the time window in each channel
+            channel_time_windows: an nx2 array containing the bounds of the time window in each channel.
+                                  A channel whose window is NaN integrates over the full time axis.
+            return_std: if True, also return the Monte Carlo standard deviations of the background
 
         Returns n_bg, ph_bg — each shape (n_channels,).
+        If return_std is True, returns n_bg, ph_bg, n_bg_std, ph_bg_std.
         """
         if self.use_time_gating and channel_time_windows is None:
             raise ValueError("you must specify the time windows for this shot if you want to compute time-resolved background")
@@ -413,7 +465,9 @@ class Hodoscope:
                 raise ValueError("you need to pass a random number generator if you want noise.")
             n_bg = rng.normal(n_bg, n_bg_std)
             ph_bg = rng.normal(ph_bg, ph_bg_std)
-        
+
+        if return_std:
+            return n_bg, ph_bg, n_bg_std, ph_bg_std
         return n_bg, ph_bg
     
     def _load_background_2d(
