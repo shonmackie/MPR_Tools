@@ -410,12 +410,27 @@ class SpectrometerPlotter:
         _nz = np.where(signal > 0)[0]
         sig_lo, sig_hi = (_nz[0], _nz[-1]) if len(_nz) else (0, len(signal) - 1)
 
+        # Monte Carlo relative variance of the signal, for the S/B error band
+        signal_rel_var = hodoscope.signal_relative_variance(
+            self.spectrometer.output_beam, self.spectrometer.reference_energy,
+            self.spectrometer.conversion_foil.particle)
+
         # Unpack per-channel background (None when no background files are configured)
         _has_bg = hodoscope.detector_used and hodoscope.neutron_background_file and hodoscope.photon_background_file
         if _has_bg:
-            neutron_bg_per_channel, photon_bg_per_channel, neutron_bg_std_per_channel, photon_bg_std_per_channel = hodoscope.compute_background(incident_particle_yield)
+            neutron_bg_per_channel, photon_bg_per_channel, neutron_bg_std_per_channel, photon_bg_std_per_channel = hodoscope.compute_background(
+                incident_particle_yield, add_noise=False,
+                channel_time_windows=channel_time_windows, return_std=True)
         else:
             neutron_bg_per_channel, photon_bg_per_channel, neutron_bg_std_per_channel, photon_bg_std_per_channel = None, None, None, None
+
+        # Non-gated background (full time axis), for the dashed comparison lines in time-gating mode.
+        # A NaN time window makes compute_background integrate over the full time axis.
+        neutron_bg_nogate = photon_bg_nogate = neutron_bg_std_nogate = photon_bg_std_nogate = None
+        if _has_bg and hodoscope.use_time_gating and not is_dual:
+            neutron_bg_nogate, photon_bg_nogate, neutron_bg_std_nogate, photon_bg_std_nogate = hodoscope.compute_background(
+                incident_particle_yield, add_noise=False,
+                channel_time_windows=np.full_like(channel_time_windows, np.nan), return_std=True)
 
         # Time-resolved background arrays (used only for the S/B overlay in time-gating mode)
         time_bins = neutron_background_vs_time = photon_background_vs_time = None
@@ -425,7 +440,7 @@ class SpectrometerPlotter:
              photon_background_vs_time, photon_background_std_vs_time) = hodoscope.load_background()
 
         # --- Secondary foil HodoscopeResponse (dual-foil mode) ---
-        signal2 = coverage2 = channel_time_windows2 = channel_edges2 = signal_std2 = None
+        signal2 = coverage2 = channel_time_windows2 = channel_edges2 = signal_std2 = signal_rel_var2 = None
         neutron_bg_per_channel2 = photon_bg_per_channel2 = None
         neutron_bg_std_per_channel2 = photon_bg_std_per_channel2 = None
         if is_dual:
@@ -433,12 +448,17 @@ class SpectrometerPlotter:
                 incident_particle_yield
             )
             coverage2 = np.where(unclipped_signal2 > 0, signal2 / unclipped_signal2, 0.0)
-            hodoscope2 = self.dual_data['spectrometer'].hodoscope
+            spec2 = self.dual_data['spectrometer']
+            hodoscope2 = spec2.hodoscope
             channel_edges2 = hodoscope2.channel_edges * 100  # m to cm
+            signal_rel_var2 = hodoscope2.signal_relative_variance(
+                spec2.output_beam, spec2.reference_energy, spec2.conversion_foil.particle)
             _has_bg2 = (hodoscope2.detector_used and hodoscope2.neutron_background_file
                         and hodoscope2.photon_background_file)
             if _has_bg2:
-                neutron_bg_per_channel2, photon_bg_per_channel2, neutron_bg_std_per_channel2, photon_bg_std_per_channel2 = self.dual_data['spectrometer'].hodoscope.compute_background(incident_particle_yield)
+                neutron_bg_per_channel2, photon_bg_per_channel2, neutron_bg_std_per_channel2, photon_bg_std_per_channel2 = hodoscope2.compute_background(
+                    incident_particle_yield, add_noise=False,
+                    channel_time_windows=channel_time_windows2, return_std=True)
             else:
                 neutron_bg_per_channel2, photon_bg_per_channel2, neutron_bg_std_per_channel2, photon_bg_std_per_channel2 = None, None, None, None
             _nz2 = np.where(signal2 > 0)[0]
@@ -446,6 +466,7 @@ class SpectrometerPlotter:
 
         # --- Trim all arrays to the nonzero signal region ---
         signal = signal[sig_lo:sig_hi + 1]
+        signal_rel_var = signal_rel_var[sig_lo:sig_hi + 1]
         coverage = coverage[sig_lo:sig_hi + 1]
         channel_edges = channel_edges[sig_lo:sig_hi + 2]
         if neutron_bg_per_channel is not None:
@@ -453,8 +474,14 @@ class SpectrometerPlotter:
             photon_bg_per_channel = photon_bg_per_channel[sig_lo:sig_hi + 1]
             neutron_bg_std_per_channel = neutron_bg_std_per_channel[sig_lo:sig_hi + 1]
             photon_bg_std_per_channel = photon_bg_std_per_channel[sig_lo:sig_hi + 1]
+        if neutron_bg_nogate is not None:
+            neutron_bg_nogate = neutron_bg_nogate[sig_lo:sig_hi + 1]
+            photon_bg_nogate = photon_bg_nogate[sig_lo:sig_hi + 1]
+            neutron_bg_std_nogate = neutron_bg_std_nogate[sig_lo:sig_hi + 1]
+            photon_bg_std_nogate = photon_bg_std_nogate[sig_lo:sig_hi + 1]
         if is_dual:
             signal2 = signal2[sig_lo2:sig_hi2 + 1]
+            signal_rel_var2 = signal_rel_var2[sig_lo2:sig_hi2 + 1]
             coverage2 = coverage2[sig_lo2:sig_hi2 + 1]
             channel_edges2 = channel_edges2[sig_lo2:sig_hi2 + 2]
             if neutron_bg_per_channel2 is not None:
@@ -671,15 +698,17 @@ class SpectrometerPlotter:
             plt.close(fig)
         print(f'Position histogram saved to {filename_counts}')
 
-        def _sb_and_sigma(sig, bg, bg_std):
+        def _sb_and_sigma(sig, sig_rel_var, bg, bg_std):
             """Return (log10_sb, sigma_log10_sb) with NaN where undefined.
 
-            sigma_log10_sb = sqrt(1/sig + (bg_std/bg)^2) / ln(10)
-            from independent Poisson signal and MC background uncertainty.
+            sigma_log10_sb = sqrt(var(S)/S^2 + (bg_std/bg)^2) / ln(10)
+            from the independent MC uncertainties of signal and background.
+            sig_rel_var is var(S)/S^2 from Hodoscope.signal_relative_variance, which does not
+            depend on whether the signal is in counts, MeV, or per source particle.
             """
             valid = (sig > 0) & (bg > 0)
             sb = np.where(valid, sig / bg, np.nan)
-            sigma_rel_sq = np.where(valid, 1.0 / sig + (bg_std / np.where(bg > 0, bg, 1.0)) ** 2, np.nan)
+            sigma_rel_sq = np.where(valid, sig_rel_var + (bg_std / np.where(bg > 0, bg, 1.0)) ** 2, np.nan)
             sigma_log10 = np.where(valid, np.sqrt(sigma_rel_sq) / np.log(10), np.nan)
             return np.log10(sb), sigma_log10
 
@@ -702,52 +731,60 @@ class SpectrometerPlotter:
             if hodoscope.use_time_gating and neutron_background_vs_time is not None and photon_background_vs_time is not None:
                 if is_dual:
                     # Gated S/B for CH2 (solid) and CD2 (dashed).
-                    log10_sb_n_ch2, sigma_log10_sb_n_ch2 = _sb_and_sigma(signal, neutron_bg_per_channel, _n_std)
+                    log10_sb_n_ch2, sigma_log10_sb_n_ch2 = _sb_and_sigma(signal, signal_rel_var, neutron_bg_per_channel, _n_std)
                     _step_band_linear(ax_sb, channel_edges, log10_sb_n_ch2, sigma_log10_sb_n_ch2, color='tab:green')
                     _step(ax_sb, channel_edges, log10_sb_n_ch2,
                           color='tab:green', linestyle='-', label='neutron (p)', linewidth=3)
-                    log10_sb_ph_ch2, sigma_log10_sb_ph_ch2 = _sb_and_sigma(signal, photon_bg_per_channel, _ph_std)
+                    log10_sb_ph_ch2, sigma_log10_sb_ph_ch2 = _sb_and_sigma(signal, signal_rel_var, photon_bg_per_channel, _ph_std)
                     _step_band_linear(ax_sb, channel_edges, log10_sb_ph_ch2, sigma_log10_sb_ph_ch2, color='tab:purple')
                     _step(ax_sb, channel_edges, log10_sb_ph_ch2,
                           color='tab:purple', linestyle='-', label='photon (p)', linewidth=3)
                     if neutron_bg_per_channel2 is not None and photon_bg_per_channel2 is not None and signal2 is not None:
                         _n_std2 = neutron_bg_std_per_channel2 if neutron_bg_std_per_channel2 is not None else np.zeros_like(neutron_bg_per_channel2)
                         _ph_std2 = photon_bg_std_per_channel2 if photon_bg_std_per_channel2 is not None else np.zeros_like(photon_bg_per_channel2)
-                        log10_sb_n_cd2, sigma_log10_sb_n_cd2 = _sb_and_sigma(signal2, neutron_bg_per_channel2, _n_std2)
+                        log10_sb_n_cd2, sigma_log10_sb_n_cd2 = _sb_and_sigma(signal2, signal_rel_var2, neutron_bg_per_channel2, _n_std2)
                         _step_band_linear(ax_sb, channel_edges2, log10_sb_n_cd2, sigma_log10_sb_n_cd2, color='tab:green')
                         _step(ax_sb, channel_edges2, log10_sb_n_cd2,
                               color='tab:green', linestyle='--', label='neutron (d)', linewidth=3)
-                        log10_sb_ph_cd2, sigma_log10_sb_ph_cd2 = _sb_and_sigma(signal2, photon_bg_per_channel2, _ph_std2)
+                        log10_sb_ph_cd2, sigma_log10_sb_ph_cd2 = _sb_and_sigma(signal2, signal_rel_var2, photon_bg_per_channel2, _ph_std2)
                         _step_band_linear(ax_sb, channel_edges2, log10_sb_ph_cd2, sigma_log10_sb_ph_cd2, color='tab:purple')
                         _step(ax_sb, channel_edges2, log10_sb_ph_cd2,
                               color='tab:purple', linestyle='--', label='photon (d)', linewidth=3)
                 else:
                     # Gated S/B: use the per-channel time-windowed background.
-                    log10_sb_n, sigma_log10_sb_n = _sb_and_sigma(signal, neutron_bg_per_channel, _n_std)
+                    log10_sb_n, sigma_log10_sb_n = _sb_and_sigma(signal, signal_rel_var, neutron_bg_per_channel, _n_std)
                     _step_band_linear(ax_sb, channel_edges, log10_sb_n, sigma_log10_sb_n, color='tab:green')
                     _step(ax_sb, channel_edges, log10_sb_n,
                           color='tab:green', linestyle='-', label='neutron', linewidth=3)
-                    log10_sb_ph, sigma_log10_sb_ph = _sb_and_sigma(signal, photon_bg_per_channel, _ph_std)
+                    log10_sb_ph, sigma_log10_sb_ph = _sb_and_sigma(signal, signal_rel_var, photon_bg_per_channel, _ph_std)
                     _step_band_linear(ax_sb, channel_edges, log10_sb_ph, sigma_log10_sb_ph, color='tab:purple')
                     _step(ax_sb, channel_edges, log10_sb_ph,
                           color='tab:purple', linestyle='-', label='photon', linewidth=3)
+                    # Non-gated S/B (dashed) for comparison: background over the full time axis.
+                    if neutron_bg_nogate is not None and photon_bg_nogate is not None:
+                        log10_sb_n_ng, _ = _sb_and_sigma(signal, signal_rel_var, neutron_bg_nogate, neutron_bg_std_nogate)
+                        _step(ax_sb, channel_edges, log10_sb_n_ng,
+                              color='tab:green', linestyle='--', label='neutron (no gate)', linewidth=2)
+                        log10_sb_ph_ng, _ = _sb_and_sigma(signal, signal_rel_var, photon_bg_nogate, photon_bg_std_nogate)
+                        _step(ax_sb, channel_edges, log10_sb_ph_ng,
+                              color='tab:purple', linestyle='--', label='photon (no gate)', linewidth=2)
             else:
-                log10_sb_n, sigma_log10_sb_n = _sb_and_sigma(signal, neutron_bg_per_channel, _n_std)
+                log10_sb_n, sigma_log10_sb_n = _sb_and_sigma(signal, signal_rel_var, neutron_bg_per_channel, _n_std)
                 _step_band_linear(ax_sb, channel_edges, log10_sb_n, sigma_log10_sb_n, color='tab:green')
                 _step(ax_sb, channel_edges, log10_sb_n,
                       color='tab:green', label=n_label, linewidth=3)
-                log10_sb_ph, sigma_log10_sb_ph = _sb_and_sigma(signal, photon_bg_per_channel, _ph_std)
+                log10_sb_ph, sigma_log10_sb_ph = _sb_and_sigma(signal, signal_rel_var, photon_bg_per_channel, _ph_std)
                 _step_band_linear(ax_sb, channel_edges, log10_sb_ph, sigma_log10_sb_ph, color='tab:purple')
                 _step(ax_sb, channel_edges, log10_sb_ph,
                       color='tab:purple', label=g_label, linewidth=3)
                 if neutron_bg_per_channel2 is not None and photon_bg_per_channel2 is not None and signal2 is not None:
                     _n_std2 = neutron_bg_std_per_channel2 if neutron_bg_std_per_channel2 is not None else np.zeros_like(neutron_bg_per_channel2)
                     _ph_std2 = photon_bg_std_per_channel2 if photon_bg_std_per_channel2 is not None else np.zeros_like(photon_bg_per_channel2)
-                    log10_sb_n_cd2, sigma_log10_sb_n_cd2 = _sb_and_sigma(signal2, neutron_bg_per_channel2, _n_std2)
+                    log10_sb_n_cd2, sigma_log10_sb_n_cd2 = _sb_and_sigma(signal2, signal_rel_var2, neutron_bg_per_channel2, _n_std2)
                     _step_band_linear(ax_sb, channel_edges2, log10_sb_n_cd2, sigma_log10_sb_n_cd2, color='tab:green')
                     _step(ax_sb, channel_edges2, log10_sb_n_cd2,
                           color='tab:green', linestyle='--', label='neutron (d)', linewidth=3)
-                    log10_sb_ph_cd2, sigma_log10_sb_ph_cd2 = _sb_and_sigma(signal2, photon_bg_per_channel2, _ph_std2)
+                    log10_sb_ph_cd2, sigma_log10_sb_ph_cd2 = _sb_and_sigma(signal2, signal_rel_var2, photon_bg_per_channel2, _ph_std2)
                     _step_band_linear(ax_sb, channel_edges2, log10_sb_ph_cd2, sigma_log10_sb_ph_cd2, color='tab:purple')
                     _step(ax_sb, channel_edges2, log10_sb_ph_cd2,
                           color='tab:purple', linestyle='--', label='photon (d)', linewidth=3)
@@ -1209,13 +1246,16 @@ class SpectrometerPlotter:
         if filename is None:
             filename = f'{self.spectrometer.figure_directory}/particle_density_heatmap.png'
 
+        def _density(spec):
+            """Density and response maps scaled like bin_hodoscope_response (yield * beam_efficiency)."""
+            particle_yield = 1.0 if incident_particle_yield is None else incident_particle_yield
+            return spec.hodoscope.compute_density_map(
+                spec.output_beam, spec.reference_energy, spec.conversion_foil.particle,
+                dx=dx, dy=dy, recoil_particle_yield=particle_yield * spec.beam_efficiency,
+            )
+
         particle = self.spectrometer.conversion_foil.particle
-        primary_response = self.performance_analyzer.get_channel_response(
-            incident_particle_yield, compute_density=True, dx=dx, dy=dy,
-        )
-        density_map = primary_response.density_map
-        X_mesh = primary_response.density_x
-        Y_mesh = primary_response.density_y
+        density_map, response_map, X_mesh, Y_mesh = _density(self.spectrometer)
 
         fig, ax = plt.subplots(figsize=(10, 8))
         divider = make_axes_locatable(ax)
@@ -1230,15 +1270,9 @@ class SpectrometerPlotter:
             self._overlay_energy_contours(ax, self.spectrometer, X_mesh, Y_mesh, dx, dy)
 
         density_map2 = response_map2 = X_mesh2 = Y_mesh2 = None
-        secondary_response = None
         if self.dual_data:
             particle2 = self.dual_data['spectrometer'].conversion_foil.particle
-            secondary_response = self.dual_data['performance_analyzer'].get_channel_response(
-                incident_particle_yield, compute_density=True, dx=dx, dy=dy,
-            )
-            density_map2 = secondary_response.density_map
-            X_mesh2 = secondary_response.density_x
-            Y_mesh2 = secondary_response.density_y
+            density_map2, response_map2, X_mesh2, Y_mesh2 = _density(self.dual_data['spectrometer'])
             im2 = ax.pcolormesh(X_mesh2, Y_mesh2, density_map2, cmap=self.dual_data['secondary_cmap'], shading='auto', alpha=0.5, norm=LogNorm())
             cax2 = divider.append_axes("bottom", size="5%", pad=0.75)
             cbar2 = fig.colorbar(im2, cax=cax2, orientation='horizontal')
@@ -1272,7 +1306,7 @@ class SpectrometerPlotter:
         if self.spectrometer.hodoscope.detector_used:
             fig, ax = plt.subplots(figsize=(10, 8))
             divider = make_axes_locatable(ax)
-            im = ax.pcolormesh(X_mesh, Y_mesh, primary_response.response_map_2d, cmap=self.primary_cmap, shading='auto', norm=LogNorm())
+            im = ax.pcolormesh(X_mesh, Y_mesh, response_map, cmap=self.primary_cmap, shading='auto', norm=LogNorm())
             cax = divider.append_axes("bottom", size="5%", pad=0.65)
             cbar = fig.colorbar(im, cax=cax, orientation='horizontal')
             response_units = '[MeV/cm$^2$-source]' if incident_particle_yield is None else '[MeV/cm$^2$]'
@@ -1281,8 +1315,8 @@ class SpectrometerPlotter:
             if overlay_energy:
                 self._overlay_energy_contours(ax, self.spectrometer, X_mesh, Y_mesh, dx, dy)
 
-            if self.dual_data and secondary_response is not None and secondary_response.response_map_2d is not None:
-                im2 = ax.pcolormesh(X_mesh2, Y_mesh2, secondary_response.response_map_2d, cmap=self.dual_data['secondary_cmap'], shading='auto', alpha=0.5, norm=LogNorm())
+            if self.dual_data and response_map2 is not None:
+                im2 = ax.pcolormesh(X_mesh2, Y_mesh2, response_map2, cmap=self.dual_data['secondary_cmap'], shading='auto', alpha=0.5, norm=LogNorm())
                 cax2 = divider.append_axes("bottom", size="5%", pad=0.75)
                 cbar2 = fig.colorbar(im2, cax=cax2, orientation='horizontal')
                 cbar2.set_label(f'$E_{{dep}}$ {response_units}')

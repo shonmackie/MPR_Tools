@@ -6,3 +6,4 @@ pandas
 pytest
 tqdm
 scipy
+openpyxl

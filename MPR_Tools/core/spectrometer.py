@@ -516,7 +516,7 @@ class MPRSpectrometer:
         
         if add_background:
             neutron_background, photon_background = self.hodoscope.compute_background(
-                particle_yield, add_noise, rng)
+                particle_yield, add_noise, rng, channel_time_windows=channel_time_windows)
             signal = signal + neutron_background + photon_background
         
         return signal, unclipped_signal, channel_time_windows
