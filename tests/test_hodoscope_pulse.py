@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from MPR_Tools import Hodoscope
+from MPR_Tools.core.hodoscope import EDEP_FATES
 
 
 BARS = np.array([  # width, height, thickness [cm]
@@ -61,6 +62,19 @@ def test_range_tables():
     ]:
         assert E[0] == 0 and R[0] == 0 and np.all(np.diff(R) > 0)
         assert np.interp(E_test, E, R) == pytest.approx(R_srim, rel=0.01)
+
+
+def test_electron_tables_and_composition():
+    h = Hodoscope(channels=BARS, reference_channel=2, wrap_thickness=WRAP_UM)
+    for (E, R), E_test, R_csda in [
+        (h.wrap_electron_range, 1.0, 0.5546e-2 / 2.702),        # ESTAR CSDA range of 1 MeV e- in Al [m]
+        (h.scintillator_electron_range, 1.0, 0.4504e-2 / 1.099), # ESTAR plastic scintillator table, integrated
+    ]:
+        assert E[0] == 0 and R[0] == 0 and np.all(np.diff(R) > 0)
+        assert np.interp(E_test, E, R) == pytest.approx(R_csda, rel=0.01)
+    # EJ-276D composition: electron density from the atom densities
+    assert h.scintillator_atom_densities['H'] == pytest.approx(4.647e28)
+    assert h.scintillator_electron_density == pytest.approx(3.537e29, rel=1e-3)
 
 
 @pytest.mark.parametrize('kwargs, message', [
@@ -149,6 +163,73 @@ def test_energy_deposition_hand_calculations():
     assert np.all(hits['E_enter'] >= hits['E_dep'])
 
 
+def test_transport_from_inside_hand_calculations():
+    h = Hodoscope(channels=BARS, reference_channel=2, wrap_thickness=WRAP_UM)
+    t, D = h.wrap_thickness, h.bar_thicknesses[0]
+    xc = (h.bar_lo + h.bar_hi) / 2
+    z0 = D / 2
+    pos = np.array([
+        [xc[0], 0.0, z0],                   # 0: +z, stops in the scintillator
+        [xc[0], 0.0, z0],                   # 1: +z, leaves through the back
+        [xc[0], 0.0, z0],                   # 2: -z, leaves through the front
+        [h.bar_hi[0] - 0.1e-3, 0.0, z0],    # 3: +x, crosses into bar 1
+        [h.bar_lo[0] + 0.1e-3, 0.0, z0],    # 4: -x, leaves through the end of the array
+    ])
+    u = np.array([[0, 0, 1], [0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0]], float)
+    E = np.array([2.0, 20.0, 20.0, 10.0, 10.0])
+    hits, tracks = h.transport_from_inside(np.zeros(5, int), pos, u, E)
+    assert tracks['fate'].tolist() == [0, 1, 7, 0, 3]
+    assert EDEP_FATES[7] == 'left through front face'
+
+    def deposits(event):
+        i = np.nonzero(hits['event'] == event)[0]
+        return dict(zip(hits['channel'][i].tolist(), hits['E_dep'][i]))
+
+    # 0: a 2 MeV proton (range ~0.07 mm) deposits everything where it starts
+    assert deposits(0) == pytest.approx({0: 2.0}, rel=1e-12)
+    # 1, 2: half the bar thickness in scintillator, then the wrap, then out (same path backwards or forwards)
+    E1 = _slow(h.scintillator_range, 20.0, D / 2)
+    E2 = _slow(h.wrap_range, E1, t)
+    for event in (1, 2):
+        assert deposits(event) == pytest.approx({0: 20.0 - E1}, rel=1e-9)
+        assert tracks['E_exit'][event] == pytest.approx(E2, rel=1e-9)
+    # 3: crosstalk into bar 1: the primary hit is in the starting bar
+    assert sorted(deposits(3)) == [0, 1]
+    i = np.nonzero(hits['event'] == 3)[0]
+    assert hits['primary'][i].tolist() == [c == 0 for c in hits['channel'][i]]
+
+    # electrons use the ESTAR tables and travel much further
+    hits_e, tracks_e = h.transport_from_inside(np.zeros(1, int), pos[:1], u[:1], E[:1], particle='electron')
+    assert tracks_e['fate'][0] == 1
+    E1e = _slow(h.scintillator_electron_range, 2.0, D / 2)
+    assert hits_e['E_dep'][0] == pytest.approx(2.0 - E1e, rel=1e-9)
+
+    # energy balance
+    for E_in, tr in ((E, tracks), (E[:1], tracks_e)):
+        np.testing.assert_allclose(tr['E_dep_total'] + tr['E_dep_wrap'] + tr['E_exit'], E_in, rtol=0, atol=1e-12)
+
+    with pytest.raises(ValueError, match='not inside'):
+        h.transport_from_inside([0], [[xc[1], 0.0, z0]], [[0, 0, 1]], [1.0])
+    with pytest.raises(ValueError, match='particle'):
+        h.transport_from_inside([0], pos[:1], u[:1], [1.0], particle='alpha')
+
+
+def test_transport_from_inside_isotropic_symmetry():
+    """Isotropic recoils from the middle plane of the bars leave through the front and back equally often."""
+    h = Hodoscope(channels=BARS, reference_channel=2, wrap_thickness=WRAP_UM)
+    rng = np.random.default_rng(1)
+    n = 40_000
+    ch = rng.integers(0, 5, n)
+    pos = np.stack([rng.uniform(h.bar_lo[ch], h.bar_hi[ch]),
+                    h.channel_y_centers[ch] + (rng.random(n) - 0.5) * h.bar_heights[ch],
+                    h.bar_thicknesses[ch] / 2], axis=1)
+    cos_t, phi = rng.uniform(-1, 1, n), rng.uniform(0, 2 * np.pi, n)
+    u = np.stack([np.sqrt(1 - cos_t**2) * np.cos(phi), np.sqrt(1 - cos_t**2) * np.sin(phi), cos_t], axis=1)
+    _, tracks = h.transport_from_inside(ch, pos, u, np.full(n, 5.0), particle='electron')
+    front, back = np.count_nonzero(tracks['fate'] == 7), np.count_nonzero(tracks['fate'] == 1)
+    assert front > 1000 and abs(front - back) < 4 * np.sqrt(front + back)
+
+
 def test_loss_fractions():
     h = Hodoscope(channels=BARS, reference_channel=2, wrap_thickness=WRAP_UM)
     xc = (h.bar_lo + h.bar_hi) / 2
@@ -225,6 +306,211 @@ def test_light_output_spectra_and_thresholds():
         h.counts_above_threshold(hits, rays, np.ones(3))
     with pytest.raises(ValueError, match='hit_type'):
         h.light_output_spectra(hits, rays, hit_type='bogus')
+
+
+# Prototype EJ-276D bar resolution (CNR NSPC hodoscope design report, Table 8): used here only as test values
+RESOLUTION = {'alpha': 0.0454, 'beta': 0.1572, 'gamma': 0.0}
+
+
+def test_resolution_function():
+    h = Hodoscope(channels=BARS, reference_channel=2, resolution=RESOLUTION)
+    # FWHM / L through the two measured points: 20.8 % at 0.6 MeVee, 7.1 % at 8.3 MeVee
+    for L, fwhm_over_L in ((0.6, 0.208), (8.3, 0.071)):
+        assert 2.35482 * h.resolution_sigma(L) / L == pytest.approx(fwhm_over_L, abs=5e-4)
+    # gamma adds an absolute width in quadrature (dominant at low light)
+    hg = Hodoscope(channels=BARS, reference_channel=2, resolution={'alpha': 0, 'beta': 0, 'gamma': 0.1})
+    np.testing.assert_allclose(hg.resolution_sigma([0.0, 1.0, 5.0]), 0.1 / 2.3548200450309493)
+    # gamma is optional
+    assert Hodoscope(channels=BARS, reference_channel=2,
+                     resolution={'alpha': 0.05, 'beta': 0.1}).resolution['gamma'] == 0.0
+    # smearing: unbiased Gaussian with the right width, never negative
+    rng = np.random.default_rng(0)
+    smeared = h.smear_light(np.full(200_000, 6.5), rng)
+    assert smeared.mean() == pytest.approx(6.5, abs=0.002)
+    assert smeared.std() == pytest.approx(h.resolution_sigma(6.5), rel=0.01)
+    assert np.all(h.smear_light(np.zeros(1000), rng) >= 0)
+    # no resolution: an error, not a silent ideal detector
+    with pytest.raises(ValueError, match='no resolution'):
+        Hodoscope(channels=BARS, reference_channel=2).smear_light([1.0], rng)
+
+
+@pytest.mark.parametrize('resolution, message', [
+    ({'alpha': 0.05}, 'missing'),
+    ({'alpha': 0.05, 'beta': 0.1, 'delta': 1}, 'unknown'),
+    ({'alpha': -0.05, 'beta': 0.1}, 'negative'),
+    ((0.05, 0.1), 'dict'),
+])
+def test_resolution_bad_arguments(resolution, message):
+    with pytest.raises(ValueError, match=message):
+        Hodoscope(channels=BARS, reference_channel=2, resolution=resolution)
+
+
+def test_resolution_in_spectra_and_thresholds():
+    h = Hodoscope(channels=BARS, reference_channel=2, wrap_thickness=WRAP_UM, resolution=RESOLUTION)
+    xc = (h.bar_lo + h.bar_hi) / 2
+    rng = np.random.default_rng(4)
+    n = 20_000
+    beam = np.array([_ray(xc[2] + rng.uniform(-1e-3, 1e-3), 0.0, 14.0) for _ in range(n)])
+    hits, rays = h.compute_energy_deposition(beam, E_REF, PROTON_MASS)
+    L_true = h.light_output(hits['E_enter'], hits['E_dep'])[0]
+    edges, S, _ = h.light_output_spectra(hits, rays, n, bin_edges=np.arange(0, 10.001, 0.05))
+    _, S_res, _ = h.light_output_spectra(hits, rays, n, bin_edges=edges, apply_resolution=True, seed=1)
+    # smearing moves events between bins but keeps them; the ideal peak is one bin, the smeared one is wide
+    assert S_res.sum() == pytest.approx(S.sum())
+    assert np.count_nonzero(S[2]) == 1 and np.count_nonzero(S_res[2]) > 10
+    centres = (edges[:-1] + edges[1:]) / 2
+    width = np.sqrt(np.average((centres - L_true)**2, weights=S_res[2]))
+    assert width == pytest.approx(h.resolution_sigma(L_true), rel=0.05)
+    # a threshold at the true peak keeps about half of the smeared events, all of the ideal ones
+    c, _ = h.counts_above_threshold(hits, rays, L_true - 1e-9, n)
+    c_res, _ = h.counts_above_threshold(hits, rays, L_true, n, apply_resolution=True, seed=1)
+    assert c[2] == pytest.approx(n) and c_res[2] / n == pytest.approx(0.5, abs=0.02)
+    # the same seed gives the same smeared light; another seed does not
+    assert h.counts_above_threshold(hits, rays, L_true, n, apply_resolution=True, seed=1)[0][2] == c_res[2]
+    assert h.counts_above_threshold(hits, rays, L_true, n, apply_resolution=True, seed=2)[0][2] != c_res[2]
+    with pytest.raises(ValueError, match='no resolution'):
+        Hodoscope(channels=BARS, reference_channel=2).light_output_spectra(hits, rays, apply_resolution=True)
+
+
+def _threshold_setup():
+    """A hodoscope, signal (hits, rays) with full deposits, partial deposits and cross-talk in ch 0 and 2,
+    and hand-made background hits (as from PulseBackground.simulate) in ch 0, 2 and 4."""
+    h = Hodoscope(channels=BARS, reference_channel=2, wrap_thickness=WRAP_UM, resolution=RESOLUTION)
+    xc = (h.bar_lo + h.bar_hi) / 2
+    rng = np.random.default_rng(11)
+    beam = [_ray(xc[k] + rng.uniform(-1e-3, 1e-3), 0.0, rng.uniform(11.0, 14.0)) for k in (0, 2) for _ in range(300)]
+    beam += [_ray(h.bar_hi[0] - rng.uniform(0.1e-3, 0.5e-3), 0.0, 14.0, ux=0.3) for _ in range(40)]  # cross-talk
+    beam += [_ray(xc[2], 0.0, rng.uniform(20.0, 30.0)) for _ in range(40)]                            # punch-through
+    beam = np.array(beam)
+    beam[:, 6] = rng.uniform(0.5, 1.5, len(beam))
+    hits, rays = h.compute_energy_deposition(beam, E_REF, PROTON_MASS)
+
+    def bkg(n, L):
+        return {'event': np.arange(n), 'channel': rng.choice([0, 2, 4], n), 'primary': np.ones(n, bool),
+                'L': L, 'rate': rng.uniform(0.5, 2.0, n)}
+    background = {'neutron': bkg(3000, rng.uniform(0.0, 9.0, 3000)), 'photon': bkg(3000, rng.exponential(1.0, 3000))}
+    return h, hits, rays, background
+
+
+def test_full_deposition_mask():
+    h, hits, rays, _ = _threshold_setup()
+    peak = h.full_deposition_mask(hits, rays)
+    crossed = np.unique(hits['ray'][~hits['primary']])
+    assert len(crossed) > 0 and np.any(rays['fate'] == 0) and np.any(rays['fate'] != 0)
+    for i in range(len(hits['ray'])):
+        r = hits['ray'][i]
+        assert peak[i] == (hits['primary'][i] and rays['fate'][r] == 0 and r not in crossed)
+
+
+def test_background_hits_in_spectra_and_thresholds():
+    h, _, _, background = _threshold_setup()
+    b = background['neutron']
+    edges, S, S_err = h.light_output_spectra(b, None, bin_edges=np.arange(0, 10.001, 0.5))
+    for k in (0, 2, 4):
+        sel = b['channel'] == k
+        np.testing.assert_allclose(S[k], np.histogram(b['L'][sel], edges, weights=b['rate'][sel])[0])
+        np.testing.assert_allclose(S_err[k], np.sqrt(np.histogram(b['L'][sel], edges, weights=b['rate'][sel]**2)[0]))
+    c, _ = h.counts_above_threshold(b, None, 3.0, recoil_particle_yield=2.0)   # a scale factor on the rates
+    np.testing.assert_allclose(c, 2 * np.bincount(b['channel'], weights=b['rate'] * (b['L'] >= 3.0), minlength=5))
+    c_res, _ = h.counts_above_threshold(b, None, 3.0, apply_resolution=True, seed=3)
+    assert c_res[0] != c[0] / 2 and c_res[0] == pytest.approx(c[0] / 2, rel=0.05)
+    with pytest.raises(ValueError, match="'L' and 'rate'"):
+        h.counts_above_threshold({k: v for k, v in b.items() if k != 'L'}, None, 3.0)
+
+
+@pytest.mark.parametrize('objective', ['significance', 'purity'])
+@pytest.mark.parametrize('tail_as_background', [True, False])
+def test_optimize_thresholds_brute_force(objective, tail_as_background):
+    """The grid scan agrees with a direct count of the hits at every grid threshold."""
+    h, hits, rays, background = _threshold_setup()
+    Y = 1e4
+    opt = h.optimize_thresholds(hits, rays, Y, background, objective=objective, min_peak_fraction=0.9,
+                                tail_as_background=tail_as_background, T_step=0.05)
+    T_grid = opt['T_grid']
+    assert T_grid[0] == 0 and np.allclose(np.diff(T_grid), 0.05) and T_grid[-1] >= opt['L_signal'].max()
+
+    L = h.light_output(hits['E_enter'], hits['E_dep'])
+    w = rays['weight'][hits['ray']] * Y / rays['weight'].sum()
+    peak = h.full_deposition_mask(hits, rays)
+    for k in range(h.total_channels):
+        def total(sel, L_, w_):
+            return np.array([w_[sel & (L_ >= T)].sum() for T in T_grid])
+        S = total(peak & (hits['channel'] == k), L, w)
+        tail = total(~peak & (hits['channel'] == k), L, w)
+        Bp = {p: total(b['channel'] == k, b['L'], b['rate']) for p, b in background.items()}
+        B = Bp['neutron'] + Bp['photon'] + (tail if tail_as_background else 0)
+        np.testing.assert_allclose(opt['S_peak'][k], S, rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(opt['S_tail'][k], tail, rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(opt['B'][k], B, rtol=1e-12, atol=1e-9)
+        for p in background:
+            np.testing.assert_allclose(opt['B_by_species'][p][k], Bp[p], rtol=1e-12, atol=1e-9)
+        n_bkg = sum(((b['channel'] == k)[:, None] & (b['L'][:, None] >= T_grid)).sum(axis=0) for b in background.values())
+        np.testing.assert_array_equal(opt['B_N'][k], n_bkg)
+        if S[0] == 0:
+            assert np.isnan(opt['T_opt'][k]) and opt['i_opt'][k] == len(T_grid) - 1
+            continue
+        with np.errstate(divide='ignore', invalid='ignore'):
+            fom = S / np.sqrt(S + B) if objective == 'significance' else S / B
+        fom = np.where((S >= 0.9 * S[0]) & (S > 0), np.nan_to_num(fom, nan=-1, posinf=1e300), -1)
+        i = opt['i_opt'][k]
+        assert fom[i] == pytest.approx(fom.max(), rel=1e-12) and opt['T_opt'][k] == T_grid[i]
+        assert S[i] >= 0.9 * S[0]
+        sel = peak & (hits['channel'] == k)   # peak_L: weighted median of the peak
+        assert w[sel & (L < opt['peak_L'][k])].sum() <= w[sel].sum() / 2 <= w[sel & (L <= opt['peak_L'][k])].sum()
+    assert np.isfinite(opt['T_opt'][[0, 2]]).all() and np.isnan(opt['T_opt'][[1, 3, 4]]).all()
+
+
+def test_optimize_thresholds_options():
+    h, hits, rays, background = _threshold_setup()
+    opt = h.optimize_thresholds(hits, rays, 1e4, background)
+    assert opt['objective'] == 'significance' and opt['min_peak_fraction'] == 0.95 and opt['tail_as_background']
+    # the optimum keeps >= 95 % of the peak, and a lower fraction can only do as well or better
+    assert np.all(opt['at_optimum']['frac'][[0, 2]] >= 0.95)
+    loose = h.optimize_thresholds(hits, rays, 1e4, background, min_peak_fraction=0.5)
+    k = [0, 2]
+    assert np.all(loose['FOM'][k, loose['i_opt'][k]] >= opt['FOM'][k, opt['i_opt'][k]])
+    # evaluate_thresholds: grid indices, or light thresholds rounded up to the grid
+    at = h.evaluate_thresholds(opt, opt['i_opt'])
+    np.testing.assert_array_equal(at['S'], opt['at_optimum']['S'])
+    at_T = h.evaluate_thresholds(opt, np.nan_to_num(opt['T_opt'], nan=1e9))
+    np.testing.assert_array_equal(at_T['S'], at['S'])
+    one = h.evaluate_thresholds(opt, 4.71)
+    i = np.searchsorted(opt['T_grid'], 4.71)
+    assert np.all(one['T'] == opt['T_grid'][i]) and np.all(one['B'] == opt['B'][:, i])
+    assert one['B_neutron'][0] + one['B_photon'][0] + one['tail'][0] == pytest.approx(one['B'][0])
+    # the result agrees with counts_above_threshold at the optimum thresholds
+    T = np.nan_to_num(opt['T_opt'], nan=1e9)
+    c, _ = h.counts_above_threshold(hits, rays, T, 1e4)
+    np.testing.assert_allclose(c, at['S'] + at['tail'], rtol=1e-12)
+    # resolution: same seed reproduces, smeared light is used everywhere, and needs a resolution
+    r1 = h.optimize_thresholds(hits, rays, 1e4, background, apply_resolution=True, seed=5)
+    r2 = h.optimize_thresholds(hits, rays, 1e4, background, apply_resolution=True, seed=5)
+    np.testing.assert_array_equal(r1['L_signal'], r2['L_signal'])
+    assert not np.array_equal(r1['L_signal'], opt['L_signal'])
+    assert not np.array_equal(r1['L_background']['photon'], background['photon']['L'])
+    np.testing.assert_array_equal(opt['L_background']['photon'], background['photon']['L'])
+    with pytest.raises(ValueError, match='no resolution'):
+        Hodoscope(channels=BARS, reference_channel=2, wrap_thickness=WRAP_UM).optimize_thresholds(
+            hits, rays, 1e4, background, apply_resolution=True)
+
+
+@pytest.mark.parametrize('kwargs, message', [
+    ({'objective': 'snr'}, 'objective'),
+    ({'min_peak_fraction': 1.5}, 'min_peak_fraction'),
+    ({'T_step': 0.0}, 'T_step'),
+    ({'background_hits': {}}, 'at least one species'),
+])
+def test_optimize_thresholds_bad_arguments(kwargs, message):
+    h, hits, rays, background = _threshold_setup()
+    args = {'background_hits': background, **kwargs}
+    with pytest.raises(ValueError, match=message):
+        h.optimize_thresholds(hits, rays, 1e4, **args)
+
+
+def test_resolution_needs_pulse_mode():
+    with pytest.raises(ValueError, match='pulse mode'):
+        Hodoscope(channels_left=2, channels_right=2, detector_width=10, detector_height=5,
+                  detector_mode='current', resolution=RESOLUTION)
 
 
 def test_energy_deposition_needs_pulse_mode():

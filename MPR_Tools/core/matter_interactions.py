@@ -218,7 +218,35 @@ class ComptonScattering:
         s0 = 8/3*np.pi*CLASSICAL_ELECTRON_RADIUS**2  # m2
         a0 = incident_energy / ELECTRON_REST_ENERGY
         return s0 * 3 / 8 / a0 * (np.log(2 * a0) + 0.5) * self.target_density
-    
+
+    @staticmethod
+    def klein_nishina_cross_section(incident_energy: float | np.ndarray) -> float | np.ndarray:
+        """Exact Klein-Nishina total cross section per free electron, in m^2, for photon energies in MeV.
+
+        Valid at all energies (get_cross_section uses the high-energy approximation and needs E > 2 m_e c^2).
+        With k = E / m_e c^2:
+            sigma = 2 pi r_e^2 { (1+k)/k^2 [ 2(1+k)/(1+2k) - ln(1+2k)/k ] + ln(1+2k)/(2k) - (1+3k)/(1+2k)^2 }
+        O. Klein and Y. Nishina, Z. Phys. 52, 853 (1929); in this form in R. D. Evans, The Atomic Nucleus
+        (McGraw-Hill, 1955), ch. 23.
+        Below k = 1e-3 the Thomson-limit series sigma_T (1 - 2k + 26k^2/5) is used instead to avoid round-off
+        (the low-energy expansion of the same formula).
+        """
+        k = np.asarray(incident_energy, dtype=float) / ELECTRON_REST_ENERGY
+        sigma_thomson = 8 / 3 * np.pi * CLASSICAL_ELECTRON_RADIUS**2
+        with np.errstate(divide='ignore', invalid='ignore'):
+            log_term = np.log1p(2 * k)
+            exact = 2 * np.pi * CLASSICAL_ELECTRON_RADIUS**2 * (
+                (1 + k) / k**2 * (2 * (1 + k) / (1 + 2 * k) - log_term / k)
+                + log_term / (2 * k)
+                - (1 + 3 * k) / (1 + 2 * k)**2
+            )
+        series = sigma_thomson * (1 - 2 * k + 26 / 5 * k**2)
+        return np.where(k < 1e-3, series, exact)
+
+    def get_total_cross_section_exact(self, incident_energy: float | np.ndarray) -> float | np.ndarray:
+        """Total macroscopic Compton cross section from the exact Klein-Nishina formula, in m^-1."""
+        return self.klein_nishina_cross_section(incident_energy) * self.target_density
+
     def _get_differential_cross_section(self, incident_energy: np.ndarray, photon_angle: np.ndarray):
         alpha_0 = incident_energy / ELECTRON_REST_ENERGY
         cos_theta = np.cos(photon_angle)
@@ -536,6 +564,27 @@ class ContinuousProbabilityDistribution:
         u_max = self.cdf(min(upper, self.max_value))
         u = rng.uniform(u_min, u_max)
         return self.cdf.solve(u)[0]
+
+    def draw_many(self, rng: np.random.Generator, size: int, n_grid: int = 2001) -> np.ndarray:
+        """
+        randomly draw `size` numbers from the probability distribution at once (vectorized)
+
+        Inverts the CDF by linear interpolation on n_grid evenly spaced points, which is much faster than
+        calling draw() once per number (that root-solves the CDF for every draw).  The error this adds is
+        far below the resolution of the tabulated distributions.
+
+        Args:
+            rng: the random number generator to use
+            size: how many numbers to draw
+            n_grid: number of points on which the CDF is tabulated
+        """
+        if self.max_value == self.min_value:
+            return np.full(size, self.min_value, dtype=float)
+        x = np.linspace(self.min_value, self.max_value, n_grid)
+        cdf = self.cdf(x)
+        cdf = (cdf - cdf[0]) / (cdf[-1] - cdf[0])
+        keep = np.concatenate([[True], np.diff(cdf) > 0])  # np.interp needs increasing x
+        return np.interp(rng.random(size), cdf[keep], x[keep])
 
 
 class DiscreteProbabilityDistribution:

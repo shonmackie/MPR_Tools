@@ -92,6 +92,8 @@ class MPRSpectrometer:
         self.output_beam: np.ndarray = np.zeros((0, 7))
         # Pulse-mode hodoscope response, set by compute_pulse_response
         self.pulse_response: Optional[dict] = None
+        # Pulse-mode signal-to-background result, set by compute_signal_to_background
+        self.signal_to_background: Optional[dict] = None
 
         print(f'MPR spectrometer initialization complete.\n')
     
@@ -579,6 +581,84 @@ class MPRSpectrometer:
             'fractions': hod.compute_loss_fractions(hits, rays),
         }
         return self.pulse_response
+
+    def compute_signal_to_background(
+        self,
+        background,
+        particle_yield: Optional[float] = None,
+        n_events: int = 1_000_000,
+        seed: Optional[int] = None,
+        objective: Literal['significance', 'purity'] = 'significance',
+        min_peak_fraction: float = 0.95,
+        tail_as_background: bool = True,
+        T_step: float = 0.02,
+        apply_resolution: bool = False,
+        reference_threshold: Optional[float] = None,
+    ) -> dict:
+        """Pulse-mode signal-to-background with optimized per-channel thresholds.
+
+        Simulates the background (if needed) and runs Hodoscope.optimize_thresholds on the signal from
+        compute_pulse_response.  The signal is the full-energy-deposition peak; see optimize_thresholds for the
+        objective and the threshold rules.  The result is also stored in self.signal_to_background for
+        plot_pulse_height_spectra and plot_threshold_optimization.
+
+        Args:
+            background: a PulseBackground (its simulate(n_events, seed) is run), or background hits
+                        {species: hits} from an earlier PulseBackground.simulate.  Its hodoscope must be this
+                        spectrometer's hodoscope.
+            particle_yield: incident particle rate [/s] (or number).  If given, compute_pulse_response(particle_yield)
+                            is run first; if None, the stored pulse_response is used.  The background is a rate
+                            [/s], so pass a rate here to compare like with like.
+            n_events, seed: background events to simulate, and the random seed of the simulation and of the
+                            resolution smearing.
+            objective, min_peak_fraction, tail_as_background, T_step, apply_resolution: see
+                            Hodoscope.optimize_thresholds.
+            reference_threshold: an optional fixed threshold [MeVee] to compare with (e.g. 4.7).
+
+        Returns the dict of Hodoscope.optimize_thresholds, plus:
+            'background_hits': {species: hits};
+            'signal_hits', 'signal_rays', 'signal_yield', 'apply_resolution': the inputs used;
+            'at_reference': Hodoscope.evaluate_thresholds at reference_threshold (None if not given);
+            'signal_channels': channels with full-deposition peak events;
+            'total': {'S', 'B', 'SB'} summed over signal_channels at the optimum thresholds
+                     (and 'S_reference', 'B_reference', 'SB_reference' with a reference_threshold).
+        """
+        hod = self.hodoscope
+        if hod.detector_mode != 'pulse':
+            raise ValueError("compute_signal_to_background needs a pulse-mode hodoscope (detector_mode='pulse').")
+        if particle_yield is not None:
+            self.compute_pulse_response(particle_yield)
+        elif self.pulse_response is None:
+            raise ValueError('No pulse-mode response available. Pass particle_yield or run '
+                             'compute_pulse_response() first.')
+        if hasattr(background, 'simulate'):
+            if background.hodoscope is not hod:
+                raise ValueError("The PulseBackground must be built on this spectrometer's hodoscope.")
+            background_hits, _ = background.simulate(n_events=n_events, seed=seed)
+        else:
+            background_hits = background
+        response = self.pulse_response
+        result = hod.optimize_thresholds(
+            response['hits'], response['rays'], response['recoil_particle_yield'], background_hits,
+            objective=objective, min_peak_fraction=min_peak_fraction, tail_as_background=tail_as_background,
+            T_step=T_step, apply_resolution=apply_resolution, seed=seed)
+        result['background_hits'] = background_hits
+        result.update(signal_hits=response['hits'], signal_rays=response['rays'],
+                      signal_yield=response['recoil_particle_yield'], apply_resolution=apply_resolution)
+        result['at_reference'] = (None if reference_threshold is None
+                                  else hod.evaluate_thresholds(result, reference_threshold))
+        result['reference_threshold'] = reference_threshold
+        signal_channels = np.nonzero(result['S_peak'][:, 0] > 0)[0]
+        result['signal_channels'] = signal_channels
+        total = {}
+        for suffix, values in (('', result['at_optimum']), ('_reference', result['at_reference'])):
+            if values is None:
+                continue
+            S, B = values['S'][signal_channels].sum(), values['B'][signal_channels].sum()
+            total.update({f'S{suffix}': S, f'B{suffix}': B, f'SB{suffix}': S / B if B > 0 else np.inf})
+        result['total'] = total
+        self.signal_to_background = result
+        return result
 
     def get_system_summary(self) -> dict:
         """

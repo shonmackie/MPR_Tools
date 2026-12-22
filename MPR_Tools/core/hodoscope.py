@@ -1,14 +1,14 @@
 """Hodoscope detector array implementation."""
 
 from pathlib import Path
-from typing import Optional, Tuple, Union, Literal
+from typing import Dict, Optional, Tuple, Union, Literal
 import numpy as np
 import pandas as pd
 from scipy.interpolate import interp1d
 
 from .conversion_foil import ConversionFoil
 from .light_output import segment_light_output
-from ..config.constants import SCINTILLATOR_MATERIALS, WRAP_MATERIALS, MASS_TO_MEV
+from ..config.constants import SCINTILLATOR_MATERIALS, WRAP_MATERIALS, MASS_TO_MEV, ATOMIC_NUMBERS, FWHM_PER_SIGMA
 
 # Fate codes returned by Hodoscope.compute_energy_deposition (rays['fate'])
 EDEP_FATES = {
@@ -19,6 +19,7 @@ EDEP_FATES = {
     4: 'missed hodoscope',
     5: 'unresolved',
     6: 'stopped in wrap',
+    7: 'left through front face',   # only for particles starting inside (transport_from_inside)
 }
 
 class Hodoscope:
@@ -48,6 +49,7 @@ class Hodoscope:
         scintillator_material: str = 'EJ276D',
         wrap_material: str = 'Al',
         wrap_thickness: float = 0.0,
+        resolution: Optional[dict] = None,
     ):
         """
         Pulse mode (detector_mode='pulse', the default):
@@ -109,10 +111,19 @@ class Hodoscope:
             scintillator_material: Pulse mode only: scintillator material, a key of SCINTILLATOR_MATERIALS.
             wrap_material: Pulse mode only: wrap material, a key of WRAP_MATERIALS.
             wrap_thickness: Pulse mode only: wrap thickness on each face of each bar, in µm (0 = no wrap).
+            resolution: Pulse mode only: light-output resolution of the scintillator + photodetector, as a dict
+                        {'alpha': ..., 'beta': ..., 'gamma': ...} of the terms of
+                            FWHM / L = sqrt(alpha^2 + beta^2 / L + gamma^2 / L^2)     (L in MeVee)
+                        alpha: constant term (light-collection non-uniformity, gain variations);
+                        beta [MeVee^1/2]: photon statistics; gamma [MeVee]: electronic noise (optional, 0).
+                        None (default): an ideal detector.  Used by smear_light and by the apply_resolution
+                        options of the pulse-height methods.
         """
         if detector_mode not in ('pulse', 'current'):
             raise ValueError(f"detector_mode must be 'pulse' or 'current', not {detector_mode!r}.")
         self.detector_mode = detector_mode
+        if detector_mode == 'current' and resolution is not None:
+            raise ValueError('resolution is only used in pulse mode.')
 
         if detector_mode == 'pulse':
             if channels is None or channels_left or channels_right or detector_width or detector_height:
@@ -126,6 +137,7 @@ class Hodoscope:
                 channels = np.loadtxt(channels, delimiter=',', comments='#', ndmin=2, encoding='utf-8')
             self._calculate_channel_edges_from_bars(channels, reference_channel, wrap_thickness * 1e-6)
             self._load_pulse_mode_materials(scintillator_material, wrap_material)
+            self.resolution = self._check_resolution(resolution)
         # Calculate detector centers
         elif channels is not None:
             if channels_left or channels_right or detector_width or detector_height:
@@ -230,10 +242,14 @@ class Hodoscope:
         self.bar_hi = self.channel_edges[1:] - wrap_thickness
 
     def _load_pulse_mode_materials(self, scintillator_material: str, wrap_material: str) -> None:
-        """Load the scintillator and wrap SRIM tables as range tables (pulse mode).
+        """Load the scintillator and wrap stopping tables as range tables, and the scintillator composition
+        (pulse mode).
 
-        Sets scintillator_range and wrap_range: (energy [MeV], CSDA range [m]) arrays, the same form as
-        ConversionFoil.integrated_stopping_data.
+        Sets scintillator_range and wrap_range (protons, from SRIM) and scintillator_electron_range and
+        wrap_electron_range (electrons, from ESTAR, if the material has a table): (energy [MeV], CSDA range
+        [m]) arrays, the same form as ConversionFoil.integrated_stopping_data.  Also sets
+        scintillator_atom_densities ({element: atoms/m^3}) and scintillator_electron_density [electrons/m^3]
+        if the composition is known.
         """
         if scintillator_material not in SCINTILLATOR_MATERIALS:
             raise ValueError(f'Unknown scintillator_material {scintillator_material!r}; '
@@ -245,12 +261,36 @@ class Hodoscope:
         self.scintillator_range = self._load_range_table(SCINTILLATOR_MATERIALS[scintillator_material]['ion_stopping_power'])
         self.wrap_range = self._load_range_table(WRAP_MATERIALS[wrap_material]['ion_stopping_power'])
 
+        self.scintillator_electron_range = self.wrap_electron_range = None
+        for name, materials, attribute in ((scintillator_material, SCINTILLATOR_MATERIALS, 'scintillator_electron_range'),
+                                           (wrap_material, WRAP_MATERIALS, 'wrap_electron_range')):
+            if 'electron_stopping_power' in materials[name]:
+                setattr(self, attribute, self._load_electron_range_table(
+                    materials[name]['electron_stopping_power'], materials[name]['density']))
+
+        atom_densities = SCINTILLATOR_MATERIALS[scintillator_material].get('atom_densities')
+        if atom_densities is None:
+            self.scintillator_atom_densities = self.scintillator_electron_density = None
+        else:
+            self.scintillator_atom_densities = {el: n * 1e6 for el, n in atom_densities.items()}  # cm^-3 to m^-3
+            self.scintillator_electron_density = sum(
+                ATOMIC_NUMBERS[el] * n for el, n in self.scintillator_atom_densities.items())
+
     @staticmethod
     def _load_range_table(filename: str) -> Tuple[np.ndarray, np.ndarray]:
         """Read a SRIM proton stopping table from data/ and integrate it into (energy [MeV], range [m])."""
         data_dir = Path(__file__).parent.parent / "data"
         energy, electronic, nuclear = np.genfromtxt(data_dir / filename, skip_header=2, unpack=True)
         stopping_power = (electronic + nuclear) / 1e-3  # MeV/mm to MeV/m
+        return ConversionFoil._preintegrate_stopping_data(energy, stopping_power)
+
+    @staticmethod
+    def _load_electron_range_table(filename: str, density: float) -> Tuple[np.ndarray, np.ndarray]:
+        """Read an ESTAR electron stopping table from data/ (as ConversionFoil does) and integrate it into
+        (energy [MeV], CSDA range [m]).  density in g/cm^3."""
+        data_dir = Path(__file__).parent.parent / "data"
+        energy, mass_stopping_power = np.genfromtxt(data_dir / filename, skip_header=8, unpack=True)
+        stopping_power = mass_stopping_power * density / 1e-2  # MeV cm^2/g to MeV/m
         return ConversionFoil._preintegrate_stopping_data(energy, stopping_power)
 
     def _calculate_channel_edges_from_parameters(
@@ -508,16 +548,9 @@ class Hodoscope:
         ux, uy = ux / norm, uy / norm
         uz = np.sqrt(1 - ux**2 - uy**2)
 
-        # Cell planes. x: global, 3 cells per channel (wrap | bar | wrap); y and z: per channel.
+        X, Yp, Zp = self._cell_planes()
         n_ch = self.total_channels
         t = self.wrap_thickness
-        X = np.empty(3 * n_ch + 1)
-        X[0::3], X[1::3], X[2::3] = self.channel_edges, self.bar_lo, self.bar_hi
-        y_lo = self.channel_y_centers - self.bar_heights / 2
-        y_hi = self.channel_y_centers + self.bar_heights / 2
-        Yp = np.stack([y_lo - t, y_lo, y_hi, y_hi + t], axis=1)  # (n_ch, 4)
-        D = self.bar_thicknesses
-        Zp = np.stack([np.full(n_ch, -t), np.zeros(n_ch), D, D + t], axis=1)
 
         # Start at the front of the wrap: trace back from the focal plane (z=0) to z=-t
         x -= ux / uz * t
@@ -533,10 +566,127 @@ class Hodoscope:
         iy = (y >= Yp[ch0, 1]).astype(int) + (y >= Yp[ch0, 2])
         iz = np.zeros(n, int)
         fate = np.where(active, 5, 4)
-        E_cur = E_in.copy()
+
+        hit_ray, hit_ch, hit_E, hit_E0, E_wrap, E_exit = self._walk_cells(
+            x, y, z, ux, uy, uz, ix, iy, iz, E_in, active, fate, (E_s, R_s), (E_w, R_w), max_steps,
+            'compute_energy_deposition', 'rays')
+
+        hits = {'ray': hit_ray, 'channel': hit_ch, 'E_dep': hit_E, 'E_enter': hit_E0,
+                'primary': hit_ch == entry_channel[hit_ray]}
+        rays = {'E_in': E_in, 'entry_channel': entry_channel, 'cos_theta': uz,
+                'E_dep_total': np.bincount(hit_ray, weights=hit_E, minlength=n), 'E_dep_wrap': E_wrap,
+                'E_exit': E_exit, 'fate': fate,
+                'x_entry': x_entry, 'y_entry': y_entry, 'weight': output_beam[:, 6].copy()}
+        return hits, rays
+
+    def transport_from_inside(
+        self,
+        channel: np.ndarray,
+        position: np.ndarray,
+        direction: np.ndarray,
+        energy: np.ndarray,
+        particle: Literal['proton', 'electron'] = 'proton',
+        max_steps: int = 400,
+    ) -> Tuple[dict, dict]:
+        """Transport charged particles that start inside the scintillator (pulse mode only), e.g. recoils
+        from background interactions in the bars.
+
+        Same physics and cell walk as compute_energy_deposition (straight line, continuous slowing down,
+        no straggling or multiple scattering, wrap deposits not seen, crossing into neighbouring bars), but
+        each particle starts in the scintillator of bar `channel` and may move in any direction, including
+        out through the front (fate 7).
+
+        Args:
+            channel: (n,) bar in whose scintillator each particle starts.
+            position: (n, 3) start point [m], x, y, z in hodoscope coordinates (z = 0 is the front face of
+                      the scintillator, +z along the beam).  Must lie inside the scintillator of `channel`.
+            direction: (n, 3) unit direction vectors.
+            energy: (n,) kinetic energy [MeV].
+            particle: 'proton' (SRIM range tables) or 'electron' (ESTAR range tables).
+            max_steps: maximum number of cells one particle may cross (fast electrons can cross many bars).
+
+        Returns (hits, tracks):
+            hits: one entry per (particle, channel) pair with energy deposited in that channel's
+                  scintillator: 'event' (index into the inputs), 'channel', 'E_dep' [MeV], 'E_enter' [MeV]
+                  (energy at the start of the deposit in that bar), 'primary' (True in the starting bar).
+            tracks: per particle: 'fate' (see EDEP_FATES), 'E_dep_total' [MeV] (all scintillator),
+                    'E_dep_wrap' [MeV], 'E_exit' [MeV] (energy on leaving the hodoscope; 0 if stopped).
+        """
+        if self.detector_mode != 'pulse':
+            raise ValueError("transport_from_inside is only available in pulse mode (detector_mode='pulse').")
+        if particle == 'proton':
+            ranges = (self.scintillator_range, self.wrap_range)
+        elif particle == 'electron':
+            ranges = (self.scintillator_electron_range, self.wrap_electron_range)
+            if ranges[0] is None or ranges[1] is None:
+                raise ValueError('The scintillator or wrap material has no electron_stopping_power table.')
+        else:
+            raise ValueError(f"particle must be 'proton' or 'electron', not {particle!r}.")
+        channel = np.asarray(channel, dtype=int)
+        position = np.asarray(position, dtype=float)
+        direction = np.asarray(direction, dtype=float)
+        energy = np.asarray(energy, dtype=float)
+        n = len(energy)
+        x, y, z = (position[:, i].copy() for i in range(3))
+        ux, uy, uz = (direction[:, i] for i in range(3))
+        X, Yp, Zp = self._cell_planes()
+        inside = ((x >= X[3 * channel + 1]) & (x <= X[3 * channel + 2]) &
+                  (y >= Yp[channel, 1]) & (y <= Yp[channel, 2]) & (z >= Zp[channel, 1]) & (z <= Zp[channel, 2]))
+        if not inside.all():
+            raise ValueError(f'{np.count_nonzero(~inside)} start points are not inside the scintillator of '
+                             f'their channel.')
+        ix = 3 * channel + 1
+        iy = np.ones(n, int)
+        iz = np.ones(n, int)
+        fate = np.full(n, 5)
+        hit_ev, hit_ch, hit_E, hit_E0, E_wrap, E_exit = self._walk_cells(
+            x, y, z, ux, uy, uz, ix, iy, iz, energy, np.ones(n, bool), fate,
+            *(tuple(np.asarray(a) for a in r) for r in ranges), max_steps, 'transport_from_inside', 'particles')
+        hits = {'event': hit_ev, 'channel': hit_ch, 'E_dep': hit_E, 'E_enter': hit_E0,
+                'primary': hit_ch == channel[hit_ev]}
+        tracks = {'fate': fate, 'E_dep_total': np.bincount(hit_ev, weights=hit_E, minlength=n),
+                  'E_dep_wrap': E_wrap, 'E_exit': E_exit}
+        return hits, tracks
+
+    def _cell_planes(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Cell boundaries of the wrapped bars.  Each bar is split into 3x3x3 cells (wrap | scintillator |
+        wrap along each axis).  X: (3 n_ch + 1,) global x planes; Yp, Zp: (n_ch, 4) per-bar y and z planes."""
+        n_ch = self.total_channels
+        t = self.wrap_thickness
+        X = np.empty(3 * n_ch + 1)
+        X[0::3], X[1::3], X[2::3] = self.channel_edges, self.bar_lo, self.bar_hi
+        y_lo = self.channel_y_centers - self.bar_heights / 2
+        y_hi = self.channel_y_centers + self.bar_heights / 2
+        Yp = np.stack([y_lo - t, y_lo, y_hi, y_hi + t], axis=1)
+        D = self.bar_thicknesses
+        Zp = np.stack([np.full(n_ch, -t), np.zeros(n_ch), D, D + t], axis=1)
+        return X, Yp, Zp
+
+    def _walk_cells(self, x, y, z, ux, uy, uz, ix, iy, iz, energy, active, fate, scint_range, wrap_range,
+                    max_steps, caller, noun):
+        """Walk particles from cell to cell (shared by compute_energy_deposition and transport_from_inside).
+
+        x, y, z [m] (modified in place), direction cosines ux, uy, uz, starting cell indices ix (global, into
+        the X planes), iy, iz (0-2 within the bar), energy [MeV], active (bool, which particles to move) and
+        fate (modified in place; set by the caller for inactive particles).  Straight lines with continuous
+        slowing down from the range tables (E [MeV], R [m]) of the scintillator (core cells) and the wrap.
+        Returns hit index, hit channel, E_dep, E_enter (per scintillator deposit), E_wrap and E_exit (per
+        particle).
+        """
+        E_s, R_s = scint_range
+        E_w, R_w = wrap_range
+        X, Yp, Zp = self._cell_planes()
+        n_ch = self.total_channels
+        n = len(energy)
+        ix, iy, iz, active = ix.copy(), iy.copy(), iz.copy(), active.copy()
+        E_cur = np.asarray(energy, dtype=float).copy()
         E_exit = np.zeros(n)
         E_wrap = np.zeros(n)
-        hit_ray, hit_ch, hit_E, hit_E0 = [], [], [], []
+        hit_idx, hit_ch, hit_E, hit_E0 = [], [], [], []
+
+        def distance_to_face(pos, d, lo, hi):
+            with np.errstate(divide='ignore', invalid='ignore'):
+                return np.maximum(np.where(d > 0, (hi - pos) / d, np.where(d < 0, (lo - pos) / d, np.inf)), 0)
 
         for _ in range(max_steps):
             idx = np.nonzero(active)[0]
@@ -545,13 +695,9 @@ class Hodoscope:
             jx, jy, jz = ix[idx], iy[idx], iz[idx]
             c = jx // 3
             ax_, ay_, az_ = ux[idx], uy[idx], uz[idx]
-            with np.errstate(divide='ignore', invalid='ignore'):
-                s_x = np.where(ax_ > 0, (X[jx + 1] - x[idx]) / ax_,
-                               np.where(ax_ < 0, (X[jx] - x[idx]) / ax_, np.inf))
-                s_y = np.where(ay_ > 0, (Yp[c, jy + 1] - y[idx]) / ay_,
-                               np.where(ay_ < 0, (Yp[c, jy] - y[idx]) / ay_, np.inf))
-            s_z = (Zp[c, jz + 1] - z[idx]) / az_
-            s_x, s_y, s_z = np.maximum(s_x, 0), np.maximum(s_y, 0), np.maximum(s_z, 0)
+            s_x = distance_to_face(x[idx], ax_, X[jx], X[jx + 1])
+            s_y = distance_to_face(y[idx], ay_, Yp[c, jy], Yp[c, jy + 1])
+            s_z = distance_to_face(z[idx], az_, Zp[c, jz], Zp[c, jz + 1])
             s_exit = np.minimum(np.minimum(s_x, s_y), s_z)  # path length to leave this cell
 
             core = (jx % 3 == 1) & (jy == 1) & (jz == 1)
@@ -562,7 +708,7 @@ class Hodoscope:
                                                         np.interp(R_left, R_w, E_w)))
             dep = E_cur[idx] - E_new
             rec = core & (dep > 0)
-            hit_ray.append(idx[rec]); hit_ch.append(c[rec]); hit_E.append(dep[rec])
+            hit_idx.append(idx[rec]); hit_ch.append(c[rec]); hit_E.append(dep[rec])
             hit_E0.append(E_cur[idx][rec])  # energy entering this bar
             E_wrap[idx[~core]] += dep[~core]
 
@@ -578,8 +724,8 @@ class Hodoscope:
             via_y = alive & ~via_z & (s_y <= s_x)
             via_x = alive & ~via_z & ~via_y
 
-            jz = jz + via_z
-            back = via_z & (jz > 2)
+            jz = jz + np.where(via_z, np.sign(az_), 0).astype(int)
+            back, front = via_z & (jz > 2), via_z & (jz < 0)
             jy = jy + np.where(via_y, np.sign(ay_), 0).astype(int)
             y_out = via_y & ((jy < 0) | (jy > 2))
             jx = jx + np.where(via_x, np.sign(ax_), 0).astype(int)
@@ -589,32 +735,25 @@ class Hodoscope:
             new_rod = via_x & ~off_end & (jx // 3 != c)
             nc = np.clip(jx // 3, 0, n_ch - 1)
             y_miss = new_rod & ((y[idx] < Yp[nc, 0]) | (y[idx] > Yp[nc, 3]))
-            z_miss = new_rod & ~y_miss & (z[idx] >= Zp[nc, 3])
+            z_back = new_rod & ~y_miss & (z[idx] >= Zp[nc, 3])   # behind the neighbour (thinner bar)
+            z_front = new_rod & ~y_miss & (z[idx] < Zp[nc, 0])   # in front of the neighbour
             jy = np.where(new_rod, (y[idx] >= Yp[nc, 1]).astype(int) + (y[idx] >= Yp[nc, 2]), jy)
             jz = np.where(new_rod, (z[idx] >= Zp[nc, 1]).astype(int) + (z[idx] >= Zp[nc, 2]), jz)
 
-            for mask, f in ((back, 1), (y_out | y_miss, 2), (off_end, 3), (z_miss, 1)):
+            for mask, f in ((back | z_back, 1), (y_out | y_miss, 2), (off_end, 3), (front | z_front, 7)):
                 fate[idx[mask]] = f
                 E_exit[idx[mask]] = E_new[mask]
-            alive &= ~(back | y_out | y_miss | off_end | z_miss)
+            alive &= ~(back | front | y_out | y_miss | off_end | z_back | z_front)
             ix[idx], iy[idx], iz[idx] = jx, jy, jz
             active[idx] = alive
 
         if active.any():
-            print(f'compute_energy_deposition: warning: {active.sum()} rays still moving after '
-                  f'{max_steps} cells (fate = unresolved).')
+            print(f'{caller}: warning: {active.sum()} {noun} still moving after {max_steps} cells '
+                  f'(fate = unresolved).')
 
-        hit_ray = np.concatenate(hit_ray).astype(int)
+        hit_idx = np.concatenate(hit_idx).astype(int)
         hit_ch = np.concatenate(hit_ch).astype(int)
-        hit_E = np.concatenate(hit_E)
-        hit_E0 = np.concatenate(hit_E0)
-        hits = {'ray': hit_ray, 'channel': hit_ch, 'E_dep': hit_E, 'E_enter': hit_E0,
-                'primary': hit_ch == entry_channel[hit_ray]}
-        rays = {'E_in': E_in, 'entry_channel': entry_channel, 'cos_theta': uz,
-                'E_dep_total': np.bincount(hit_ray, weights=hit_E, minlength=n), 'E_dep_wrap': E_wrap,
-                'E_exit': E_exit, 'fate': fate,
-                'x_entry': x_entry, 'y_entry': y_entry, 'weight': output_beam[:, 6].copy()}
-        return hits, rays
+        return hit_idx, hit_ch, np.concatenate(hit_E), np.concatenate(hit_E0), E_wrap, E_exit
 
     def compute_loss_fractions(self, hits: dict, rays: dict) -> dict:
         """Per-channel fractions of signal protons that are likely to be lost below the counting threshold.
@@ -688,39 +827,260 @@ class Hodoscope:
                 'f_CT': f_CT, 'f_CT_err': f_CT_err, 'f_Al': f_Al, 'f_Al_err': f_Al_err, 'N_in': N_in,
                 'f_CT_and_Al': f_both, 'f_end': f_end}
 
+    @staticmethod
+    def _check_resolution(resolution: Optional[dict]) -> Optional[dict]:
+        """Validate the resolution dict: alpha and beta required, gamma optional (0); all >= 0."""
+        if resolution is None:
+            return None
+        if not isinstance(resolution, dict):
+            raise ValueError("resolution must be a dict {'alpha': ..., 'beta': ..., 'gamma': ...} or None.")
+        unknown = set(resolution) - {'alpha', 'beta', 'gamma'}
+        missing = {'alpha', 'beta'} - set(resolution)
+        if unknown or missing:
+            raise ValueError(f'resolution needs the keys alpha and beta (and optionally gamma); '
+                             f'missing {sorted(missing)}, unknown {sorted(unknown)}.')
+        checked = {'alpha': float(resolution['alpha']), 'beta': float(resolution['beta']),
+                   'gamma': float(resolution.get('gamma', 0.0))}
+        if any(v < 0 for v in checked.values()):
+            raise ValueError(f'resolution terms must not be negative: {checked}.')
+        return checked
+
+    def resolution_sigma(self, L: np.ndarray) -> np.ndarray:
+        """Gaussian 1-sigma width [MeVee] of the measured light for true light L [MeVee] (pulse mode):
+            sigma = L sqrt(alpha^2 + beta^2 / L + gamma^2 / L^2) / 2.3548 = sqrt(alpha^2 L^2 + beta^2 L + gamma^2) / 2.3548
+        """
+        if getattr(self, 'resolution', None) is None:
+            raise ValueError('This hodoscope has no resolution; pass Hodoscope(resolution={...}).')
+        r = self.resolution
+        L = np.clip(np.asarray(L, dtype=float), 0.0, None)
+        return np.sqrt((r['alpha'] * L)**2 + r['beta']**2 * L + r['gamma']**2) / FWHM_PER_SIGMA
+
+    def smear_light(self, L: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Measured light [MeVee]: each L replaced by a Gaussian sample with width resolution_sigma(L), clipped
+        at 0 (pulse mode; needs a resolution)."""
+        L = np.asarray(L, dtype=float)
+        return np.clip(L + rng.normal(size=L.shape) * self.resolution_sigma(L), 0.0, None)
+
     def _hit_light_and_weights(
         self,
         hits: dict,
-        rays: dict,
+        rays: Optional[dict],
         recoil_particle_yield: float,
         hit_type: Literal['all', 'primary', 'secondary'],
+        apply_resolution: bool = False,
+        seed: Union[None, int, np.random.Generator] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Light [MeVee], channel and particle weight of each selected hit (pulse mode)."""
+        """Light [MeVee], channel and weight of each selected hit (pulse mode).  With apply_resolution, the
+        light is smeared with smear_light (seed: a random seed, or a Generator to draw from).
+
+        Signal hits come with the rays of compute_energy_deposition; the weight of a hit is its ray's share of
+        recoil_particle_yield.  Background hits (from PulseBackground.simulate, with 'L' and 'rate') come with
+        rays=None; the weight of a hit is its rate times recoil_particle_yield (a scale factor)."""
         if self.detector_mode != 'pulse':
             raise ValueError("Pulse-height spectra are only available in pulse mode (detector_mode='pulse').")
-        if 'weight' not in rays or (len(hits['ray']) and hits['ray'].max() >= len(rays['weight'])):
+        background = rays is None
+        if background:
+            if 'L' not in hits or 'rate' not in hits:
+                raise ValueError("With rays=None, hits must be background hits from PulseBackground.simulate "
+                                 "(with 'L' and 'rate').")
+        elif 'weight' not in rays or (len(hits['ray']) and hits['ray'].max() >= len(rays['weight'])):
             raise ValueError('hits and rays must both come from one call of compute_energy_deposition.')
         if hit_type == 'all':
-            keep = np.ones(len(hits['ray']), bool)
+            keep = np.ones(len(hits['channel']), bool)
         elif hit_type == 'primary':
             keep = hits['primary']
         elif hit_type == 'secondary':
             keep = ~hits['primary']
         else:
             raise ValueError(f"hit_type must be 'all', 'primary' or 'secondary', not {hit_type!r}.")
-        L = self.light_output(hits['E_enter'][keep], hits['E_dep'][keep])
-        # Same normalization as bin_to_channels: every ray in the beam carries weight / sum(weight) of the yield
-        w = rays['weight'][hits['ray'][keep]] * recoil_particle_yield / np.sum(rays['weight'])
+        L = hits['L'] if background else self.light_output(hits['E_enter'], hits['E_dep'])
+        if apply_resolution:  # smear every hit, so a hit gets the same noise whatever hit_type selects
+            rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
+            L = self.smear_light(L, rng)
+        L = L[keep]
+        if background:
+            w = hits['rate'][keep] * recoil_particle_yield
+        else:
+            # Same normalization as bin_to_channels: every ray in the beam carries weight / sum(weight) of the yield
+            w = rays['weight'][hits['ray'][keep]] * recoil_particle_yield / np.sum(rays['weight'])
         return L, hits['channel'][keep], w
+
+    @staticmethod
+    def full_deposition_mask(hits: dict, rays: dict) -> np.ndarray:
+        """True for the signal hits in the full-energy-deposition peak (pulse mode).
+
+        A peak hit is the primary hit of a proton that stops in the scintillator of the channel it entered
+        (fate 0, 'stopped in scintillator') and deposits nothing in a neighbouring channel.  All other hits
+        (partial deposits, cross-talk, protons that stop in the wrap or leave the bar) form the signal tail.
+
+        Args:
+            hits, rays: from compute_energy_deposition.
+
+        Returns a boolean array, one entry per hit.
+        """
+        crossed = np.zeros(len(rays['fate']), bool)
+        crossed[hits['ray'][~hits['primary']]] = True    # rays with a cross-talk hit
+        r = hits['ray']
+        return hits['primary'] & (rays['fate'][r] == 0) & ~crossed[r]
+
+    def _counts_above_grid(self, channel: np.ndarray, L: np.ndarray, w: np.ndarray,
+                           T_grid: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Weighted counts and their Monte Carlo variance in each channel with L >= T, for every T in T_grid
+        (ascending): shape (n_channels, n_T) each."""
+        top = max(T_grid[-1], L.max() if L.size else 0.0) + 1.0
+        edges = np.append(T_grid, top)
+        ch_edges = np.arange(self.total_channels + 1) - 0.5
+        H, _, _ = np.histogram2d(channel, L, bins=[ch_edges, edges], weights=w)
+        H2, _, _ = np.histogram2d(channel, L, bins=[ch_edges, edges], weights=w**2)
+        above = lambda h: np.cumsum(h[:, ::-1], axis=1)[:, ::-1]   # total with L >= edges[i]
+        return above(H), above(H2)
+
+    def optimize_thresholds(
+        self,
+        signal_hits: dict,
+        signal_rays: dict,
+        signal_yield: float,
+        background_hits: Dict[str, dict],
+        objective: Literal['significance', 'purity'] = 'significance',
+        min_peak_fraction: float = 0.95,
+        tail_as_background: bool = True,
+        T_step: float = 0.02,
+        apply_resolution: bool = False,
+        seed: Optional[int] = None,
+    ) -> dict:
+        """Per-channel light-output threshold that best separates the full-deposition signal peak from the
+        background (pulse mode only).
+
+        Only the full-energy-deposition peak (full_deposition_mask) is the wanted signal S: losses from partial
+        deposits and cross-talk are corrected for separately.  The threshold T is scanned on a grid of step
+        T_step [MeVee]; counts above T come from the individual hits, so there is no histogram binning.  For
+        each channel the chosen T maximizes
+            objective='significance': S / sqrt(S + B)  (the smallest statistical uncertainty of the
+                                      background-subtracted peak counts), or
+            objective='purity':       S / B,
+        among the thresholds that keep at least min_peak_fraction of the peak (so the threshold sits below the
+        peak, where the result is insensitive to the light-output calibration).  Channels without peak events
+        are switched off: i_opt is the last grid point and T_opt is NaN.
+
+        Args:
+            signal_hits, signal_rays: from compute_energy_deposition.
+            signal_yield: recoil_particle_yield of the signal (as in light_output_spectra); with a rate
+                          [protons/s] all counts are in events/s.
+            background_hits: {species: hits} from PulseBackground.simulate (e.g. {'neutron': ..., 'photon': ...}).
+            objective: 'significance' (default) or 'purity'.
+            min_peak_fraction: the smallest fraction of the peak that a threshold may keep (default 0.95).
+            tail_as_background: count the signal tail (signal hits outside the peak) as background (default).
+            T_step: threshold grid step [MeVee].
+            apply_resolution: smear every signal and background hit with the detector resolution (needs
+                              Hodoscope(resolution=...)).  False (default): ideal detector.
+            seed: random seed for the smearing.  One random stream smears the signal hits and then each
+                  background species in the order of background_hits.
+
+        Returns a dict:
+            'T_grid': shape (n_T,) [MeVee].
+            per channel and threshold, shape (n_channels, n_T): 'S_peak', 'S_tail', 'B' (total background,
+                including the tail if tail_as_background), 'B_var' (its Monte Carlo variance), 'B_N' (number
+                of Monte Carlo background events, excluding the tail), 'FOM' (the objective);
+            'B_by_species': {species: (n_channels, n_T)}.
+            per channel: 'T_opt' [MeVee], 'i_opt' (grid index), 'peak_L' (weighted median light of the peak
+                [MeVee], NaN without peak events), 'at_optimum' (evaluate_thresholds at i_opt).
+            'objective', 'min_peak_fraction', 'tail_as_background', and 'L_signal', 'L_background'
+            ({species: L}): the light of each hit as used (after smearing).
+        """
+        if objective not in ('significance', 'purity'):
+            raise ValueError(f"objective must be 'significance' or 'purity', not {objective!r}.")
+        if not 0.0 <= min_peak_fraction <= 1.0:
+            raise ValueError(f'min_peak_fraction must be between 0 and 1, not {min_peak_fraction}.')
+        if T_step <= 0:
+            raise ValueError(f'T_step must be positive, not {T_step}.')
+        if not background_hits:
+            raise ValueError('background_hits must hold at least one species, e.g. {"neutron": hits}.')
+        n_ch = self.total_channels
+        rng = np.random.default_rng(seed) if apply_resolution else None
+        L, ch, w = self._hit_light_and_weights(signal_hits, signal_rays, signal_yield, 'all', apply_resolution, rng)
+        peak = self.full_deposition_mask(signal_hits, signal_rays)
+        bkg = {p: self._hit_light_and_weights(h, None, 1.0, 'all', apply_resolution, rng)
+               for p, h in background_hits.items()}
+        L_max = max([L.max() if L.size else 0.0] + [b[0].max() for b in bkg.values() if b[0].size])
+        T_grid = np.arange(0.0, L_max + T_step, T_step)
+
+        S_peak, _ = self._counts_above_grid(ch[peak], L[peak], w[peak], T_grid)
+        S_tail, S_tail_var = self._counts_above_grid(ch[~peak], L[~peak], w[~peak], T_grid)
+        B_by_species, B_var, B_N = {}, np.zeros_like(S_peak), np.zeros_like(S_peak)
+        for p, (Lb, chb, wb) in bkg.items():
+            B_by_species[p], var = self._counts_above_grid(chb, Lb, wb, T_grid)
+            B_var = B_var + var
+            B_N = B_N + self._counts_above_grid(chb, Lb, np.ones(len(Lb)), T_grid)[0]
+        B = sum(B_by_species.values())
+        if tail_as_background:
+            B, B_var = B + S_tail, B_var + S_tail_var
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            FOM = S_peak / np.sqrt(S_peak + B) if objective == 'significance' else S_peak / B
+        allowed = (S_peak >= min_peak_fraction * S_peak[:, [0]]) & (S_peak > 0)
+        FOM_ok = np.where(allowed, np.nan_to_num(FOM, nan=-1.0, posinf=np.finfo(float).max), -1.0)
+        has_peak = S_peak[:, 0] > 0
+        i_opt = np.where(has_peak, np.argmax(FOM_ok, axis=1), len(T_grid) - 1)
+        T_opt = np.where(has_peak, T_grid[i_opt], np.nan)
+
+        peak_L = np.full(n_ch, np.nan)
+        for k in np.unique(ch[peak]):
+            sel = peak & (ch == k)
+            order = np.argsort(L[sel])
+            cw = np.cumsum(w[sel][order])
+            peak_L[k] = L[sel][order][np.searchsorted(cw, cw[-1] / 2)]
+
+        result = {'T_grid': T_grid, 'S_peak': S_peak, 'S_tail': S_tail, 'B': B, 'B_var': B_var, 'B_N': B_N,
+                  'B_by_species': B_by_species, 'FOM': FOM, 'T_opt': T_opt, 'i_opt': i_opt, 'peak_L': peak_L,
+                  'objective': objective, 'min_peak_fraction': min_peak_fraction,
+                  'tail_as_background': tail_as_background,
+                  'L_signal': L, 'L_background': {p: b[0] for p, b in bkg.items()}}
+        result['at_optimum'] = self.evaluate_thresholds(result, i_opt)
+        return result
+
+    def evaluate_thresholds(self, optimization: dict, thresholds: Union[float, np.ndarray, None] = None,
+                            ) -> dict:
+        """Per-channel signal and background at given thresholds, from the result of optimize_thresholds.
+
+        Args:
+            optimization: the dict returned by optimize_thresholds.
+            thresholds: integer grid indices (one per channel, e.g. optimization['i_opt']), or light-output
+                        thresholds [MeVee] (one value, or one per channel), rounded up to the threshold grid.
+
+        Returns a dict of arrays, one value per channel: 'T' [MeVee] (the grid threshold used), 'S' (peak
+        signal), 'B' (background), 'B_<species>' for each species, 'tail' (signal tail), 'B_N' (Monte Carlo
+        background events), 'frac' (fraction of the peak kept), 'SB' (S / B), 'SB_err' (its Monte Carlo
+        1-sigma uncertainty from the background), 'rel_unc' (sqrt(S + B) / S, the statistical uncertainty of
+        the background-subtracted peak counts per unit of the count's time unit).
+        """
+        T_grid = optimization['T_grid']
+        n_ch = self.total_channels
+        t = np.asarray(thresholds)
+        if np.issubdtype(t.dtype, np.integer):
+            i = np.broadcast_to(t, (n_ch,))
+        else:
+            T = np.broadcast_to(t.astype(float), (n_ch,))
+            i = np.minimum(np.searchsorted(T_grid, T - 1e-9), len(T_grid) - 1)
+        k = np.arange(n_ch)
+        S, B, tail = optimization['S_peak'][k, i], optimization['B'][k, i], optimization['S_tail'][k, i]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            out = {'T': T_grid[i], 'S': S, 'B': B, 'tail': tail, 'B_N': optimization['B_N'][k, i],
+                   'frac': S / optimization['S_peak'][:, 0], 'SB': S / B,
+                   'SB_err': S / B * np.sqrt(optimization['B_var'][k, i]) / B, 'rel_unc': np.sqrt(S + B) / S}
+        for p, Bp in optimization['B_by_species'].items():
+            out[f'B_{p}'] = Bp[k, i]
+        return out
 
     def light_output_spectra(
         self,
         hits: dict,
-        rays: dict,
+        rays: Optional[dict],
         recoil_particle_yield: float = 1.0,
         bin_width: float = 0.1,
         bin_edges: Optional[np.ndarray] = None,
         hit_type: Literal['all', 'primary', 'secondary'] = 'all',
+        apply_resolution: bool = False,
+        seed: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Pulse-height (light output) spectrum of the signal in each channel (pulse mode only).
 
@@ -728,23 +1088,31 @@ class Hodoscope:
         channel, with light L = light_output(E_enter, E_dep) [MeVee]; a proton that deposits energy in two
         channels (cross-talk) gives an event in each.
 
+        Background: pass the hits of one species from PulseBackground.simulate with rays=None.  Each hit then
+        has its own light 'L' and rate 'rate' [/s], and the spectra are in events/s per bin.
+
         Args:
-            hits, rays: from compute_energy_deposition.
+            hits, rays: from compute_energy_deposition; or background hits and None.
             recoil_particle_yield: the number of recoil particles represented by the whole output beam, as in
                                    bin_to_channels; pass particle_yield * spectrometer.beam_efficiency.
-                                   With a rate [particles/s] the spectra are in events/s per bin.
+                                   With a rate [particles/s] the spectra are in events/s per bin.  For
+                                   background hits, a scale factor on the rates (default 1).
             bin_width: light-output bin width [MeVee], used when bin_edges is not given.  The bins then run
                        from 0 to just above the largest light output.
             bin_edges: light-output bin edges [MeVee]; overrides bin_width.  Events outside are not counted.
             hit_type: 'all' (default), 'primary' (hits in the channel the proton entered), or 'secondary'
                       (cross-talk hits in a neighbouring channel).
+            apply_resolution: smear each hit's light with the detector resolution (smear_light; needs
+                              Hodoscope(resolution=...)).  False (default): ideal detector.
+            seed: random seed for the smearing (the same seed gives the same smeared light).
 
         Returns (bin_edges, spectra, spectra_err):
             bin_edges: shape (n_bins + 1,) [MeVee].
             spectra: shape (n_channels, n_bins), events per bin (in the units of recoil_particle_yield).
             spectra_err: same shape, Monte Carlo 1-sigma uncertainty sqrt(sum of squared event weights).
         """
-        L, channel, w = self._hit_light_and_weights(hits, rays, recoil_particle_yield, hit_type)
+        L, channel, w = self._hit_light_and_weights(hits, rays, recoil_particle_yield, hit_type,
+                                                    apply_resolution, seed)
         if bin_edges is None:
             L_top = L.max() if L.size else bin_width
             bin_edges = np.arange(0.0, L_top + bin_width, bin_width)
@@ -764,20 +1132,25 @@ class Hodoscope:
     def counts_above_threshold(
         self,
         hits: dict,
-        rays: dict,
+        rays: Optional[dict],
         thresholds: Union[float, np.ndarray],
         recoil_particle_yield: float = 1.0,
         hit_type: Literal['all', 'primary', 'secondary'] = 'all',
+        apply_resolution: bool = False,
+        seed: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Signal events per channel with light output at or above a threshold (pulse mode only).
+        """Events per channel with light output at or above a threshold (pulse mode only).
 
         Counts are computed from the individual hits, so they do not depend on any histogram binning.
 
         Args:
-            hits, rays: from compute_energy_deposition.
+            hits, rays: from compute_energy_deposition; or background hits from PulseBackground.simulate and None
+                        (see light_output_spectra).
             thresholds: light-output threshold [MeVee], one value for all channels or one per channel.
-            recoil_particle_yield: as in light_output_spectra (particle_yield * spectrometer.beam_efficiency).
+            recoil_particle_yield: as in light_output_spectra (particle_yield * spectrometer.beam_efficiency;
+                                   for background hits a scale factor, default 1).
             hit_type: 'all' (default), 'primary', or 'secondary' (see light_output_spectra).
+            apply_resolution, seed: as in light_output_spectra.
 
         Returns (counts, counts_err): shape (n_channels,), events with L >= threshold of their channel, and the
         Monte Carlo 1-sigma uncertainty sqrt(sum of squared event weights).
@@ -789,7 +1162,8 @@ class Hodoscope:
         elif thresholds.shape != (n_ch,):
             raise ValueError(f'thresholds must be a single value or have one value per channel ({n_ch}), '
                              f'not shape {thresholds.shape}.')
-        L, channel, w = self._hit_light_and_weights(hits, rays, recoil_particle_yield, hit_type)
+        L, channel, w = self._hit_light_and_weights(hits, rays, recoil_particle_yield, hit_type,
+                                                    apply_resolution, seed)
         above = L >= thresholds[channel]
         counts = np.bincount(channel[above], weights=w[above], minlength=n_ch)
         counts_err = np.sqrt(np.bincount(channel[above], weights=w[above] ** 2, minlength=n_ch))

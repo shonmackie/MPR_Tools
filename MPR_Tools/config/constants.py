@@ -3,11 +3,13 @@
 # Physical constants
 AVOGADRO = 6.022e23
 NEUTRON_MASS = 1.00867  # amu
+PROTON_MASS = 1.00728  # amu
 ELECTRON_REST_ENERGY = 0.510999  # MeV
 CLASSICAL_ELECTRON_RADIUS = 2.81794032e-15  # m
 FINE_STRUCTURE_CONSTANT = 1/137.035999
 LIGHT_SPEED = 2.99792458e8  # m/s
 MASS_TO_MEV = 931.494  # MeV/amu
+FWHM_PER_SIGMA = 2.3548200450309493  # 2 sqrt(2 ln 2), Gaussian FWHM / sigma
 
 # Material properties
 FOIL_MATERIALS = {
@@ -172,12 +174,20 @@ FOIL_MATERIALS = {
     },
 }
 
+# Atomic numbers of the elements used in the material compositions below.
+ATOMIC_NUMBERS = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'Al': 13}
+
 # Pulse-mode hodoscope materials.  ion_stopping_power is a SRIM proton table in data/
-# (same format as CH2srimdata.txt: E[MeV], electronic and nuclear -dE/dx [MeV/mm]).
+# (same format as CH2srimdata.txt: E[MeV], electronic and nuclear -dE/dx [MeV/mm]);
+# electron_stopping_power is a NIST ESTAR table in data/ (same format as CH2_estar.txt:
+# E[MeV], total mass stopping power [MeV cm^2/g]).
 SCINTILLATOR_MATERIALS = {
     'EJ276D': {
         'density': 1.099,  # g/cm^3
         'ion_stopping_power': 'EJ276Dsrimdata.txt',
+        'electron_stopping_power': 'EJ276D_estar.txt',  # ESTAR "plastic scintillator" at 1.099 g/cm^3
+        # Atom densities [atoms/cm^3] (Eljen EJ-276D data sheet).  Electron density 3.537e23 /cm^3.
+        'atom_densities': {'H': 4.647e22, 'C': 4.944e22, 'N': 0.0705e22, 'O': 0.0705e22},
         # Proton light output L(E) = a*E - b*(1 - exp(-c*E)) [MeVee], see core/light_output.py.
         # K.D. Ngo et al., "Fast neutron response characterization of an EJ-276 plastic scintillator for use
         # as a neutron monitor", Nucl. Instrum. Methods Phys. Res. A 1051 (2023) 168216,
@@ -198,5 +208,6 @@ WRAP_MATERIALS = {
     'Al': {
         'density': 2.702,  # g/cm^3
         'ion_stopping_power': 'Alsrimdata.txt',
+        'electron_stopping_power': 'Al_estar.txt',
     },
 }
