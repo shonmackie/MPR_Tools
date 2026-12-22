@@ -110,6 +110,30 @@ def test_compton_scatter():
     plt.close()
 
 
+def test_klein_nishina_total():
+    from numpy import linspace, trapezoid, sin, cos
+    from MPR_Tools.config.constants import CLASSICAL_ELECTRON_RADIUS as r_e, ELECTRON_REST_ENERGY
+
+    # Thomson limit and textbook values (barn = 1e-28 m^2)
+    assert isclose(ComptonScattering.klein_nishina_cross_section(1e-6), 0.66524e-28, rtol=1e-4, atol=0)
+    assert isclose(ComptonScattering.klein_nishina_cross_section(1.0), 0.2112e-28, rtol=1e-3, atol=0)
+    assert isclose(ComptonScattering.klein_nishina_cross_section(10.0), 0.05099e-28, rtol=1e-3, atol=0)
+    # continuous across the switch to the low-energy series
+    k_switch = 1e-3 * ELECTRON_REST_ENERGY
+    assert isclose(ComptonScattering.klein_nishina_cross_section(k_switch * 0.999),
+                   ComptonScattering.klein_nishina_cross_section(k_switch * 1.001), rtol=1e-5, atol=0)
+    # agrees with numerical integration of the Klein-Nishina dsigma/dOmega over all angles
+    theta = linspace(0, pi, 20001)
+    for E in [0.1, 0.5, 2.0, 14.0]:
+        P = 1 / (1 + E / ELECTRON_REST_ENERGY * (1 - cos(theta)))
+        dsigma = 0.5 * r_e**2 * P**2 * (P + 1 / P - sin(theta)**2)
+        numeric = trapezoid(dsigma * 2 * pi * sin(theta), theta)
+        assert isclose(ComptonScattering.klein_nishina_cross_section(E), numeric, rtol=1e-6, atol=0)
+    # macroscopic version scales with the electron density
+    assert isclose(ComptonScattering(target_density=3.5e29).get_total_cross_section_exact(1.0),
+                   0.2112e-28 * 3.5e29, rtol=1e-3, atol=0)
+
+
 def test_pair_production():
     pair_production = PairProduction(
         target_density=1,

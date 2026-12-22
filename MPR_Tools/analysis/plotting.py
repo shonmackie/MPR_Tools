@@ -1348,12 +1348,27 @@ class SpectrometerPlotter:
             raise ValueError('No pulse-mode response available. Run spectrometer.compute_pulse_response() first.')
         return response
 
+    def _mean_proton_energy(self, hits: dict, rays: dict) -> np.ndarray:
+        """Weighted mean energy [MeV] of the recoil protons whose primary hit is in each channel (NaN if none),
+        from the output beam that compute_energy_deposition was run on."""
+        n_ch = self.spectrometer.hodoscope.total_channels
+        beam = self.spectrometer.output_beam
+        if len(beam) != len(rays['weight']):   # the output beam has changed since the pulse response
+            return np.full(n_ch, np.nan)
+        E = self.spectrometer.reference_energy * (1 + beam[:, 5])
+        r, ch = hits['ray'][hits['primary']], hits['channel'][hits['primary']]
+        w = rays['weight'][r]
+        total = np.bincount(ch, weights=w, minlength=n_ch)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return np.where(total > 0, np.bincount(ch, weights=w * E[r], minlength=n_ch) / total, np.nan)
+
     def plot_pulse_height_spectra(
         self,
         channels: Optional[Union[int, list]] = None,
         thresholds: Optional[Union[float, np.ndarray]] = None,
         filename: Optional[str] = None,
         log_scale: bool = True,
+        show_background: bool = True,
     ) -> None:
         """
         Plot the light-output (pulse-height) spectrum of the signal in hodoscope channels (pulse mode).
@@ -1362,22 +1377,43 @@ class SpectrometerPlotter:
         the binning.  Each plot shows all hits in the channel, the cross-talk part (hits from protons that
         entered a neighbouring channel), and the threshold with the fraction of events above it.
 
+        After spectrometer.compute_signal_to_background() (and with show_background), each plot instead shows
+        the signal split into the full-deposition peak and the tail, the background of each species, and the
+        optimum threshold.  The light is that used in the optimization (smeared if apply_resolution was set), binned with
+        the bin width of compute_pulse_response up to the top of the threshold scan.  The legend then also
+        summarizes the channel: total rate, rate above the optimum threshold (peak signal, background by species
+        and signal tail), S/B with its Monte Carlo error, and sqrt(S+B)/S.  (A reference threshold given to
+        compute_signal_to_background is shown by plot_threshold_optimization, not here.)
+
+        The title gives the channel's position and the weighted mean energy of the protons whose primary hit
+        is in it.
+
         Args:
             channels: one channel index (0-based) or a list of them.  If one channel is given, its plot is saved
                       to `filename` (default {figure_directory}/pulse_height_spectrum_ch{NN}.png).  If None (the
                       default) or a list, one plot per channel is saved in {figure_directory}/pulse_height_spectra/
                       (channels without signal are skipped).
             thresholds: light-output threshold [MeVee], one value or one per channel.  Defaults to the
-                        thresholds given to compute_pulse_response, if any.
+                        thresholds given to compute_pulse_response, if any (not when the background is shown).
             filename: output file for a single channel.
             log_scale: logarithmic y axis.
+            show_background: show the background and optimum thresholds of compute_signal_to_background, if it
+                             was run.
         """
         response = self._pulse_response()
         hod = self.spectrometer.hodoscope
         n_ch = hod.total_channels
         edges, spectra = response['bin_edges'], response['spectra']
         spectra_err, secondary = response['spectra_err'], response['spectra_secondary']
-        if thresholds is None:
+        sb = self.spectrometer.signal_to_background if show_background else None
+        if sb is not None:
+            sb_width = float(np.median(np.diff(edges)))
+            sb_edges = np.arange(0.0, sb['T_grid'][-1] + 2 * sb_width, sb_width)
+            _, sig_ch, sig_w = hod._hit_light_and_weights(sb['signal_hits'], sb['signal_rays'], sb['signal_yield'], 'all')
+            sig_L = sb['L_signal']
+            sig_peak = hod.full_deposition_mask(sb['signal_hits'], sb['signal_rays'])
+            background_colors = ['tab:blue', 'tab:red', 'tab:green', 'tab:purple', 'tab:brown']
+        if thresholds is None and sb is None:   # with the background shown, only thresholds passed here are drawn
             thresholds = response['thresholds']
         if thresholds is not None:
             thresholds = np.broadcast_to(np.asarray(thresholds, dtype=float), (n_ch,))
@@ -1405,27 +1441,76 @@ class SpectrometerPlotter:
 
         bin_width = np.diff(edges)
         x_lo, x_hi = hod.channel_edges[:-1] * 100, hod.channel_edges[1:] * 100
+        E_mean = self._mean_proton_energy(response['hits'], response['rays'])
         for c, path in paths.items():
-            fig, ax = plt.subplots(figsize=(10, 5))
-            ax.stairs(spectra[c] / bin_width, edges, color=self.primary_color, linewidth=2, label='all hits')
-            ax.fill_between(edges[:-1], (spectra[c] - spectra_err[c]) / bin_width,
-                            (spectra[c] + spectra_err[c]) / bin_width, step='post',
-                            color=self.primary_color, alpha=0.25, linewidth=0)
-            if secondary[c].sum() > 0:
-                ax.stairs(secondary[c] / bin_width, edges, color='tab:blue', linewidth=1.5, linestyle='--',
-                          label='cross-talk hits')
+            fig, ax = plt.subplots(figsize=(14, 5.5))
+            summary = []   # legend lines without a curve
+            if sb is None:
+                x_edges = edges
+                ax.stairs(spectra[c] / bin_width, edges, color=self.primary_color, linewidth=2, label='all hits')
+                ax.fill_between(edges[:-1], (spectra[c] - spectra_err[c]) / bin_width,
+                                (spectra[c] + spectra_err[c]) / bin_width, step='post',
+                                color=self.primary_color, alpha=0.25, linewidth=0)
+                if secondary[c].sum() > 0:
+                    ax.stairs(secondary[c] / bin_width, edges, color='tab:blue', linewidth=1.5, linestyle='--',
+                              label='cross-talk hits')
+            else:
+                x_edges = sb_edges
+                parts = [('signal: full-deposition peak', sig_L, sig_ch, sig_w, sig_peak, 'k', 2),
+                         ('signal: tail (partial deposits, cross-talk)', sig_L, sig_ch, sig_w, ~sig_peak, '0.5', 1.5)]
+                for j, (species, h) in enumerate(sb['background_hits'].items()):
+                    parts.append((f'{species} background', sb['L_background'][species], h['channel'], h['rate'],
+                                  np.ones(len(h['channel']), bool), background_colors[j % len(background_colors)], 1.5))
+                for label, L_p, ch_p, w_p, sel_p, color, lw in parts:
+                    sel = sel_p & (ch_p == c)
+                    if sel.any():
+                        counts_p = np.histogram(L_p[sel], sb_edges, weights=w_p[sel])[0]
+                        ax.stairs(counts_p / sb_width, sb_edges, color=color, linewidth=lw, label=label)
+                # summary of the channel: totals at T = 0 and above the optimum threshold
+                species = list(sb['B_by_species'])
+                B_sp0 = {p: sb['B_by_species'][p][c, 0] for p in species}
+                S0, tail0 = sb['S_peak'][c, 0], sb['S_tail'][c, 0]
+                summary.append(f'total rate: {S0 + tail0 + sum(B_sp0.values()):.4g} /s  (signal peak {S0:.4g}, '
+                               f'tail {tail0:.3g}, ' + ', '.join(f'{p} {v:.3g}' for p, v in B_sp0.items()) + ')')
+                if np.isfinite(sb['T_opt'][c]):
+                    at = sb['at_optimum']
+                    ax.axvline(sb['T_opt'][c], color='tab:orange', linewidth=2,
+                               label=f'optimum threshold {sb["T_opt"][c]:.2f} MeVee ({sb["objective"]})')
+                    above = at['S'][c] + at['tail'][c] + sum(at[f'B_{p}'][c] for p in species)
+                    tail_note = ' incl. tail' if sb['tail_as_background'] else ''
+                    summary += [
+                        f'above threshold: {above:.4g} /s',
+                        f'   signal peak S {at["S"][c]:.4g} /s ({100 * at["frac"][c]:.1f}% of the peak)',
+                        f'   background B{tail_note} {at["B"][c]:.3g} /s  (' +
+                        ', '.join(f'{p} {at[f"B_{p}"][c]:.3g}' for p in species) + f', tail {at["tail"][c]:.3g})',
+                        f'S/B {at["SB"][c]:.3g} +/- {at["SB_err"][c]:.2g} (MC);  sqrt(S+B)/S {100 * at["rel_unc"][c]:.2g}% in 1 s',
+                    ]
+                    if at['B_N'][c] < 10:
+                        summary.append(f'   ({int(at["B_N"][c])} MC background events above threshold)')
+                else:
+                    summary.append('no full-deposition signal: channel switched off')
             if thresholds is not None:
                 fraction = counts[c] / totals[c] if totals[c] > 0 else np.nan
                 ax.axvline(thresholds[c], color='k', linestyle=':', linewidth=2,
                            label=f'threshold {thresholds[c]:.3g} MeVee ({100 * fraction:.2f}% above)')
+                if sb is None:
+                    summary.append(f'above threshold: {counts[c]:.4g} of {totals[c]:.4g}')
+            elif sb is None:
+                summary.append(f'total: {totals[c]:.4g}')
+            for line in summary:
+                ax.plot([], [], ' ', label=line)
             if log_scale:
                 ax.set_yscale('log')
-            ax.set_xlim(edges[0], edges[-1])
+                if sb is not None:
+                    peak_height = max(ax.get_ylim()[1], 1e-300)
+                    ax.set_ylim(bottom=max(ax.get_ylim()[0], peak_height * 1e-7))
+            ax.set_xlim(x_edges[0], x_edges[-1])
             ax.set_xlabel('Light output [MeVee]')
             ax.set_ylabel('Events per MeVee')
-            ax.set_title(f'Channel {c}  ({x_lo[c]:.2f} to {x_hi[c]:.2f} cm)', fontsize=14)
+            energy = f',  mean proton energy {E_mean[c]:.2f} MeV' if np.isfinite(E_mean[c]) else ''
+            ax.set_title(f'Channel {c}  ({x_lo[c]:.2f} to {x_hi[c]:.2f} cm){energy}', fontsize=14)
             ax.grid(True, alpha=0.3)
-            ax.legend(fontsize=11, loc='upper left')
+            ax.legend(fontsize=10, loc='upper left', bbox_to_anchor=(1.01, 1.0), borderaxespad=0)
             fig.tight_layout()
             fig.savefig(path, dpi=150, bbox_inches='tight')
             plt.close(fig)
@@ -1433,6 +1518,66 @@ class SpectrometerPlotter:
             print(f'Pulse height spectrum saved to {paths[channels[0]]}')
         else:
             print(f'{len(paths)} pulse height spectra saved to {self.spectrometer.figure_directory}/pulse_height_spectra/')
+
+    def plot_threshold_optimization(self, filename: Optional[str] = None, min_signal: float = 0.0) -> None:
+        """
+        Plot the result of spectrometer.compute_signal_to_background() per channel (pulse mode): the optimum
+        threshold with the peak light, the peak signal to background S/B (with its Monte Carlo error), and the
+        statistical uncertainty sqrt(S + B) / S of the background-subtracted peak counts; each at the optimum
+        and, if given, at the reference threshold.
+
+        Args:
+            filename: output file (default {figure_directory}/threshold_optimization.png).
+            min_signal: only show channels with at least this much full-deposition peak signal (in the units of
+                        the particle yield, e.g. events/s).
+        """
+        sb = getattr(self.spectrometer, 'signal_to_background', None)
+        if sb is None:
+            raise ValueError('No signal-to-background result available. '
+                             'Run spectrometer.compute_signal_to_background() first.')
+        if filename is None:
+            filename = f'{self.spectrometer.figure_directory}/threshold_optimization.png'
+        S0 = sb['S_peak'][:, 0]
+        show = np.nonzero((S0 > 0) & (S0 >= min_signal))[0]
+        if show.size == 0:
+            print('No channel with signal to plot.')
+            return
+        cases = [('optimum', sb['at_optimum'], '-', 'o')]
+        if sb['at_reference'] is not None:
+            cases.append((f'{sb["reference_threshold"]:.3g} MeVee', sb['at_reference'], '--', 's'))
+
+        fig, axes = plt.subplots(3, 1, figsize=(11, 12), sharex=True)
+        axes[0].plot(show, sb['peak_L'][show], 'k.', label='median light of the peak')
+        axes[0].plot(show, sb['T_opt'][show], 'o', color=self.primary_color, label='optimum threshold')
+        if sb['at_reference'] is not None:
+            axes[0].axhline(sb['reference_threshold'], color='0.3', linestyle='--', linewidth=1,
+                            label='reference threshold')
+        axes[0].set_ylabel('Light output [MeVee]', fontsize=13)
+        for label, values, ls, marker in cases:
+            axes[1].errorbar(show, values['SB'][show], yerr=values['SB_err'][show], linestyle=ls, marker=marker,
+                             markersize=4, capsize=2, label=label)
+            axes[2].plot(show, 100 * values['rel_unc'][show], linestyle=ls, marker=marker, markersize=4, label=label)
+        no_background = show[sb['at_optimum']['B'][show] == 0]
+        if no_background.size:   # S/B infinite: no Monte Carlo background event above the threshold
+            finite = sb['at_optimum']['SB'][show][np.isfinite(sb['at_optimum']['SB'][show])]
+            top = finite.max() * 2 if finite.size else 1.0
+            axes[1].plot(no_background, np.full(no_background.size, top), '^', color='0.4',
+                         label='no MC background above the optimum')
+        axes[1].set_ylabel('Peak signal / background', fontsize=13)
+        axes[2].set_ylabel('sqrt(S + B) / S [%]', fontsize=13)
+        for ax in axes[1:]:
+            ax.set_yscale('log')
+        for ax in axes:
+            ax.grid(True, which='both', alpha=0.3)
+            ax.legend(fontsize=11)
+        axes[-1].set_xlabel('Channel')
+        total = sb['total']
+        axes[0].set_title(f'Thresholds: {sb["objective"]}, >= {100 * sb["min_peak_fraction"]:.0f}% of the peak kept; '
+                          f'total S/B {total["SB"]:.3g}', fontsize=13)
+        fig.tight_layout()
+        fig.savefig(filename, dpi=150, bbox_inches='tight')
+        plt.close(fig)
+        print(f'Threshold optimization plot saved to {filename}')
 
     def plot_loss_fractions(self, filename: Optional[str] = None) -> None:
         """
